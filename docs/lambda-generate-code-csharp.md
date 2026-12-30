@@ -28,8 +28,8 @@ no Roslyn or `tree-sitter` dependency. Discovery decisions are filename-driven.
    conventions
 3. **Project Context**: `.outcomeops.yaml` provides project-specific structure
    information
-4. **Code Maps**: The generate-code-maps Lambda discovers your existing
-   patterns
+4. **Code Maps**: Code-map generation (`process-repo-summary`) discovers
+   your existing patterns
 
 This means the same C# backend works for:
 - ASP.NET Core Web APIs
@@ -89,7 +89,7 @@ file an issue so we can prioritize follow-up discovery rules.
 
 Configure OutcomeOps in your repository. The config file serves two purposes:
 
-1. **Code Map Discovery** (generate-code-maps): Where to find code units
+1. **Code Map Discovery** (`process-repo-summary`): Where to find code units
 2. **Code Generation** (generate-code): How to generate new code
 
 ```yaml
@@ -100,7 +100,7 @@ code_generation:
   backend: "csharp"
 
   # === Code Map Discovery Options ===
-  # These control how generate-code-maps discovers your code structure
+  # These control how process-repo-summary discovers your code structure
   # C# uses .csproj-driven boundaries by default - usually no config needed
 
   # Override default source roots
@@ -501,13 +501,12 @@ The C# backend uses regex and filesystem heuristics only - **no AST parsing**.
 
 ### Initial Setup
 
-```bash
-# Generate code maps for all repos
-ENVIRONMENT=prd ./scripts/outcome-ops-assist generate-code-maps
-
-# Generate for single repo
-ENVIRONMENT=prd ./scripts/outcome-ops-assist generate-code-maps my-csharp-app
-```
+Code maps are generated when the repository syncs, not by a command. Add
+the repository to a workspace (GitHub App, GitLab or Azure DevOps
+connection). The first sync summarizes every code unit; later syncs
+(scheduled, or **Sync now** on the repository) re-summarize only the
+units whose files changed. `process-repo-summary` discovers the code
+units and `process-batch-summary` writes their summaries.
 
 ### Trigger Code Generation
 

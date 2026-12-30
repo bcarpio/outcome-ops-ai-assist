@@ -435,8 +435,10 @@ Model access is granted through specific ARN-scoped IAM policies, not blanket Be
 | Lambda | Memory | Timeout | Purpose |
 |--------|--------|---------|---------|
 | chat-streaming | 1 GB | 900s | Streaming RAG chat (LWA) |
-| ingest-docs | 512 MB | 900s | Document ingestion from GitHub |
-| generate-code-maps | 512 MB | 900s | Code map generation |
+| file-ingestion | 512 MB | 300s | Normalizes synced documents into the knowledge-base bucket |
+| process-documents | 1 GB | 300s | Embeds documents into S3 Vectors |
+| process-repo-summary | 2 GB | 600s | Repo summary and code-unit discovery |
+| process-batch-summary | 2 GB | 900s | Code-unit summaries (code maps) |
 | generate-code | 512 MB | 900s | AI code generation pipeline |
 | query-kb | 256 MB | 30s | Knowledge base queries |
 | ask-claude | 256 MB | 120s | Direct Claude queries |

@@ -33,9 +33,6 @@ OutcomeOps applies **Context Engineering** to AI-assisted development: give AI a
 
 **Context-engineered AI coding:**
 - AI queries YOUR patterns → Generates YOUR standard code → You review outcomes only
-
-**Result: 100-200x ROI, 16-hour tasks → 15 minutes**
-
 ---
 
 ## Detailed System Design

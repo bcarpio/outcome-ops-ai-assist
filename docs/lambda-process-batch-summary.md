@@ -4,7 +4,7 @@ Processes code map batch summaries from SQS queue and stores them in S3 Vectors 
 
 ## Purpose
 
-The process-batch-summary Lambda function is an SQS consumer that processes file batches created by the generate-code-maps Lambda. For each batch, it:
+The process-batch-summary Lambda function is an SQS consumer that processes code-unit batches queued by `process-repo-summary`. For each batch, it:
 1. Fetches file contents from GitHub
 2. Generates detailed summaries using Claude via Bedrock
 3. Creates embeddings using Bedrock Titan v2
@@ -223,7 +223,7 @@ aws sqs receive-message \
 - **Unit tests**: `lambda/tests/unit/test_process_batch_summary.py`
 - **SQS queue**: `terraform/sqs.tf`
 - **Lambda Terraform**: `terraform/lambda.tf`
-- **Producer Lambda**: `docs/lambda-generate-code-maps.md`
+- **Producer Lambda**: `docs/lambda-process-repo-summary.md`
 - **ADR-001**: Terraform Infrastructure Patterns
 - **ADR-004**: Lambda Handler Standards
 

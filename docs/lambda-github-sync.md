@@ -67,7 +67,7 @@ Receives from the `github-sync` standard queue:
 
 ```json
 {
-  "workspace_id": "B1MgdLzM1j0YeyAqCWbyxg",
+  "workspace_id": "ws_example_id",
   "repo_name": "owner/repo-name",
   "installation_id": "12345",
   "trigger": "scheduled"
@@ -83,7 +83,7 @@ Sends to the `repo-summaries` FIFO queue:
   "repo": "repo-name",
   "repo_project": "owner/repo-name",
   "repo_type": "application",
-  "workspace_id": "B1MgdLzM1j0YeyAqCWbyxg",
+  "workspace_id": "ws_example_id",
   "installation_id": "12345",
   "all_files": ["lambda/handler.py", "terraform/main.tf", "..."],
   "discover_code_units": true
@@ -99,7 +99,7 @@ Sends per-file messages to the `file-ingestion` queue:
 ```json
 {
   "source": "github",
-  "workspace_id": "B1MgdLzM1j0YeyAqCWbyxg",
+  "workspace_id": "ws_example_id",
   "repo_name": "owner/repo-name",
   "repo_type": "standards",
   "file_path": "docs/adr/ADR-001.md",

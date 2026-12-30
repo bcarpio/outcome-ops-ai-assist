@@ -25,15 +25,15 @@ Complete technical documentation for OutcomeOps AI Assist system internals, depl
 
 | Component | Technology | Notes |
 |-----------|-----------|-------|
-| **Compute** | AWS Lambda (Python 3.12) | Serverless functions |
-| **Knowledge Base** | AWS Bedrock (Titan v2 + Claude) | Embeddings + LLM |
-| **Vector Storage** | S3 Vectors | Native vector database for semantic search |
-| **State Tracking** | DynamoDB | Commit SHAs for incremental ingestion |
-| **Document Storage** | S3 | ADRs, READMEs, code artifacts |
-| **Messaging** | SQS FIFO | Batch processing queue |
-| **Infrastructure** | Terraform | IaC for all AWS resources |
-| **Source Control** | GitHub API | Read-only repo access |
-| **CI/CD** | GitHub Actions | Automated deployments |
+| **Compute** | AWS Lambda (Python 3.12), Fargate | Lambdas for pipelines and APIs; Fargate for the chat UI and MCP server |
+| **Models** | Amazon Bedrock | Embeddings, rerank, and advanced/basic chat models, all set in tfvars (`bedrock_*_model_id`) |
+| **Vector Storage** | S3 Vectors | Semantic search over docs and code maps |
+| **State** | DynamoDB | Workspaces, per-pipeline commit SHAs (ADR-061), symbol graph, chat, audit |
+| **Document Storage** | S3 | Normalized documents and code-map summaries |
+| **Messaging** | SQS (FIFO and standard) | Sync, ingestion and code-map work queues |
+| **Infrastructure** | Terraform | All AWS resources |
+| **Source Control** | GitHub App, GitLab, Azure DevOps | Read-only repo access per workspace connection |
+| **CI** | GitHub Actions | Tests, security scans, Terraform validate, SonarCloud, PR checks. Deploys are a manual `terraform apply` |
 
 ---
 
@@ -41,61 +41,26 @@ Complete technical documentation for OutcomeOps AI Assist system internals, depl
 
 ```
 outcome-ops-ai-assist/
-├── docs/
-│   ├── adr/                           # Architecture Decision Records
-│   │   ├── ADR-001-create-adrs.md    # ADR pattern and template
-│   │   └── TEMPLATE.md               # Template for new ADRs
-│   ├── lambda-ingest-docs.md         # Ingest Lambda documentation
-│   ├── lambda-generate-code-maps.md  # Code maps Lambda documentation
-│   ├── lambda-analyze-pr.md          # PR analysis Lambda documentation
-│   ├── architecture.md               # System architecture & design
-│   ├── deployment.md                 # Deployment & operations guide
-│   └── README.md                     # This docs directory overview
-├── lambda/
-│   ├── ingest-docs/                 # Lambda: Ingest ADRs/READMEs/Docs
-│   │   ├── handler.py               # Main ingestion handler
-│   │   ├── requirements.txt         # Python dependencies
-│   │   └── tests/                   # Unit tests for this Lambda
-│   ├── generate-code-maps/          # Lambda: Generate code maps
-│   │   ├── handler.py               # Main code map generation handler
-│   │   ├── backends/                # Pluggable backend abstraction
-│   │   │   ├── base.py              # Abstract base classes
-│   │   │   ├── factory.py           # Backend registry and factory
-│   │   │   └── lambda_backend.py    # Lambda serverless backend
-│   │   ├── state_tracker.py         # State persistence for incremental updates
-│   │   └── requirements.txt         # Python dependencies
-│   ├── analyze-pr/                  # Lambda: GitHub PR analysis orchestration
-│   │   ├── handler.py               # Main PR analysis handler
-│   │   └── requirements.txt         # Python dependencies
-│   ├── process-pr-check/            # Lambda: PR check worker (SQS consumer)
-│   │   ├── handler.py               # Main check processing handler
-│   │   ├── check_handlers/          # Check handler implementations
-│   │   │   ├── __init__.py          # Package exports
-│   │   │   ├── adr_compliance.py    # ADR compliance check
-│   │   │   ├── architectural_duplication.py  # Duplication detection
-│   │   │   ├── breaking_changes.py  # Dependency detection
-│   │   │   ├── readme_freshness.py  # README adequacy check
-│   │   │   └── test_coverage.py     # Test file verification
-│   │   └── requirements.txt         # Python dependencies
-│   └── tests/
-│       ├── unit/                    # Unit tests for all Lambdas
-│       ├── integration/             # Integration tests
-│       ├── fixtures/                # Test fixtures and sample data
-│       ├── conftest.py              # Pytest configuration
-│       └── Makefile                 # Test execution targets
-├── terraform/
-│   ├── main.tf                      # Core infrastructure
-│   ├── lambda.tf                    # Lambda module configuration
-│   ├── dynamodb.tf                  # DynamoDB table
-│   ├── s3.tf                        # S3 knowledge base bucket
-│   ├── variables.tf                 # Variable definitions
-│   ├── backend.tf                   # Remote state configuration
-│   ├── prd.tfvars                   # Prod environment (in .gitignore)
-│   └── .tfvars.example              # Template for tfvars files
-├── Makefile                         # Build orchestration
-├── .gitignore                       # Git ignore patterns
-└── README.md                        # Project overview
+├── docs/                 # Customer-facing docs; ADRs under docs/adr/
+├── lambda/               # One directory per Lambda (handler.py + requirements.txt)
+│   ├── shared/           # Code bundled into every Lambda that uses it
+│   └── tests/            # Centralized pytest suite (unit/, integration/)
+├── terraform/            # Infrastructure; *.tfvars.example are the templates
+├── containers/           # Container-only MCP servers
+├── scripts/              # outcome-ops-assist CLI and operator scripts
+├── ui/                   # React frontend and Express proxy
+└── Makefile              # Build, test, audit and layer/image targets
 ```
+
+The Lambdas this reference mentions most:
+
+- **Sync:** `github-sync`, `gitlab-sync`, `azure-devops-sync` (and a scheduler for each) read a workspace's repos and queue the work.
+- **Documents:** `file-ingestion` writes normalized files to the knowledge-base bucket; `process-documents` embeds them into S3 Vectors.
+- **Code maps:** `process-repo-summary` discovers code units (pluggable backends in `lambda/process-repo-summary/backends/`); `process-batch-summary` writes each unit's summary.
+- **Query and chat:** `query-kb`, `ask-claude`, `chat`, and the MCP server (`lambda/mcp-server/`, runs on Fargate).
+- **PR checks:** `analyze-pr` (orchestration) and `process-pr-check` (check workers).
+
+For every Lambda, see its `docs/lambda-*.md` page.
 
 ---
 
@@ -103,47 +68,28 @@ outcome-ops-ai-assist/
 
 ### 1. Knowledge Base Ingestion
 
-Automatically ingest patterns from your codebase:
+Repositories and other sources (Confluence, Jira, SharePoint and the rest) are connected to a **workspace** in the UI. Each connection syncs on a schedule, or immediately with **Sync now**.
 
-```bash
-# Manual trigger
-aws lambda invoke \
-  --function-name prd-outcome-ops-ai-assist-ingest-docs \
-  response.json
-```
+For a repository, the sync reads the tree at HEAD and:
 
-**What gets ingested:**
-- **ADRs** from `docs/adr/` (Architecture Decision Records)
-- **READMEs** from repository roots
-- **Function-specific docs** from `docs/lambda-*.md` (avoids chunking large files)
-- **Architecture docs** from `docs/architecture.md`
-- **Deployment docs** from `docs/deployment.md`
+- sends documentation files (ADRs, READMEs, `docs/**/*.md`, classified by `.outcomeops.yaml` `ingestion` settings) through `file-ingestion` to the knowledge-base bucket, where `process-documents` embeds them into S3 Vectors;
+- queues the repo for code-map generation (below);
+- updates the symbol graph for supported languages.
 
-**Stored in S3 Vectors with embeddings** for semantic search and RAG pipelines.
+Each pipeline records the last commit it completed (`last_docs_sha`, `last_code_map_sha`, `last_gkg_sha`; ADR-061), so later syncs process only what changed.
 
-**Full details:** See lambda-ingest-docs.md
-
----
+**Full details:** [lambda-github-sync.md](lambda-github-sync.md)
 
 ### 2. Code Map Generation
 
-Analyze your repositories to extract architectural patterns and code organization using a **pluggable backend abstraction**.
+Code maps are AI summaries of your code's structure: handlers, infrastructure, tests and how they fit together. They are generated when a repository syncs, not by a command.
 
-**Backend Architecture:**
-- **Pluggable design**: Supports multiple architecture types (Lambda, K8s, monolith)
-- **Lambda Serverless Backend**: Discovers Lambda handlers, infrastructure, frontend, tests, and documentation
-- **Backend Factory**: Registry-based pattern for easy backend instantiation
-- **State Tracking**: Incremental updates via git-based change detection
-- **Extensible**: Add new backends by implementing the CodeMapBackend interface
+- `process-repo-summary` writes an architectural summary for the repo and discovers its **code units** with a language backend (Python, TypeScript, Java, C#, Go, ABAP and React; chosen with `code_generation.backend` in `.outcomeops.yaml`).
+- `process-batch-summary` summarizes each code unit and stores it in S3 Vectors.
+- The first sync summarizes every code unit. Later syncs re-summarize only the units whose files changed.
+- Summaries describe structure and behavior and leave out literal values (ADR-027); exact values come from source at answer time (ADR-030).
 
-**Currently Supported:**
-- **Lambda serverless**: Analyzes AWS Lambda architectures (current implementation)
-- **Kubernetes**: Coming soon
-- **Monolith**: Coming soon
-
-**Full details:** See lambda-generate-code-maps.md
-
----
+**Full details:** [lambda-process-repo-summary.md](lambda-process-repo-summary.md), [lambda-process-batch-summary.md](lambda-process-batch-summary.md)
 
 ### 3. Query Knowledge Base
 
@@ -159,7 +105,7 @@ outcome-ops-assist "Show me examples of DynamoDB patterns"
 1. Generates query embedding via Bedrock Titan v2
 2. Vector searches S3 Vectors for candidate documents (<100ms)
 3. Reranks candidates with Cohere Rerank 3.5 for precision ranking
-4. Passes top reranked results to Claude Sonnet 4.5
+4. Passes top reranked results to the configured Bedrock chat model
 5. Returns grounded answer with source citations
 
 **See:** [CLI Usage Guide](cli-usage.md) for installation, options, examples, and troubleshooting
@@ -429,18 +375,16 @@ As you build your project, document decisions here. The knowledge base ingests t
 
 ## ADR Ingestion Pipeline
 
-ADRs flow into the knowledge base:
+ADRs are documents like any other, so they follow the document path:
 
 ```
-docs/adr/*.md
+docs/adr/*.md in a connected repo
+     ↓  repo sync (github-sync / gitlab-sync / azure-devops-sync)
+file-ingestion  →  knowledge-base S3 bucket
+     ↓  S3 event
+process-documents  →  embeddings (Bedrock)  →  S3 Vectors
      ↓
-[ingest-docs Lambda]
-     ↓
-Generate embedding via Bedrock Titan v2
-     ↓
-Store in S3 Vectors with metadata
-     ↓
-Available for queries + code generation
+Available to chat, MCP, query-kb and PR checks
 ```
 
 ---
@@ -449,34 +393,9 @@ Available for queries + code generation
 
 ### Required Parameters
 
-Create `prd.tfvars`:
+Copy `terraform/prd.tfvars.example` to `prd.tfvars` and fill it in. The example file is the reference for every variable; [Getting Started](getting-started.md) walks through the ones a first deploy needs (VPC, domain and certificate, Azure AD, GitHub App) and [Deployment Guide](deployment-guide.md) covers the rest.
 
-```hcl
-aws_region           = "us-east-1"
-environment          = "prd"
-app_name             = "outcome-ops-ai-assist"
-
-# GitHub access
-github_token_ssm_path = "/outcome-ops/prd/github-token"
-
-# Bedrock models
-bedrock_embedding_model = "amazon.titan-embed-text-v2:0"
-bedrock_claude_model    = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-
-# Repository allowlist
-repos_to_ingest = [
-  {
-    name    = "outcome-ops-ai-assist"
-    owner   = "bcarpio"
-    type    = "application"  # or "standards" for ADR-only repos
-  },
-  {
-    name    = "outcome-ops-analytics"
-    owner   = "bcarpio"
-    type    = "application"
-  }
-]
-```
+Repositories are not listed in tfvars. They are added to a workspace in the UI after the GitHub App (or a GitLab or Azure DevOps connection) is set up ([github-app-setup.md](github-app-setup.md)).
 
 ### Resource Tagging
 
@@ -543,45 +462,19 @@ Follow PascalCase for tag keys (e.g., `CostCenter`, `BusinessUnit`, `DataClassif
 
 ### Secrets Management
 
-Store sensitive data in AWS Secrets Manager:
-
-```bash
-aws secretsmanager create-secret \
-  --name outcome-ops/dev/github-token \
-  --secret-string "your-github-token"
-```
-
-Lambda functions retrieve at runtime.
-
----
+Integration credentials (GitHub App private key, OAuth client secrets, database passwords) are stored as SSM SecureString parameters or come from the OAuth flows in the UI. They are never written to tfvars. See [Getting Started](getting-started.md) for the parameters a deploy needs.
 
 ## Deployment
 
-### Dev Environment
+Deploys are a manual, full `terraform apply` from the operator's machine. CI validates and tests but does not apply.
 
 ```bash
 cd terraform
-terraform workspace select prd
 terraform plan -var-file=prd.tfvars
 terraform apply -var-file=prd.tfvars
 ```
 
-### Production Environment
-
-```bash
-cd terraform
-terraform workspace select prd
-terraform plan -var-file=prd.tfvars
-terraform apply -var-file=prd.tfvars
-```
-
-### CI/CD Pipeline
-
-GitHub Actions automatically:
-1. Validates Terraform syntax
-2. Runs security scans (Trivy, Snyk)
-3. Plans infrastructure changes
-4. Applies on main branch (with manual approval for prod)
+Build the Lambda layers and container images first when they changed (`make build-all-layers`, `make build-mcp-server-image`, and so on). See [Deployment Guide](deployment-guide.md).
 
 ---
 
@@ -589,13 +482,13 @@ GitHub Actions automatically:
 
 ### CloudWatch Logs
 
-All Lambda functions log to CloudWatch:
-- `prd-outcome-ops-ai-assist-ingest-docs`: Ingestion events
-- `prd-outcome-ops-ai-assist-query-kb`: Knowledge base queries (vector search + RAG)
-- `prd-outcome-ops-ai-assist-ask-claude`: RAG generations
-- `prd-outcome-ops-ai-assist-generate-code-maps`: Code analysis
-- `prd-outcome-ops-ai-assist-analyze-pr`: PR analysis orchestration
-- `prd-outcome-ops-ai-assist-process-pr-check`: PR check worker (SQS consumer)
+Every Lambda logs to `/aws/lambda/<environment>-<app_name>-<function>`. The ones to check first:
+
+- `github-sync` (and `gitlab-sync`, `azure-devops-sync`): repo syncs and what they queued
+- `process-documents`: document embedding
+- `process-repo-summary`, `process-batch-summary`: code-map generation
+- `chat`, `query-kb`, `ask-claude`: answers
+- `analyze-pr`, `process-pr-check`: PR checks
 
 ### CloudWatch Alarms
 
@@ -614,33 +507,23 @@ aws logs tail /aws/lambda/prd-outcome-ops-ai-assist-ask-claude --follow
 
 ## Testing
 
-### Unit Tests
-
 ```bash
-pip install pytest pytest-cov moto boto3
-pytest tests/unit --cov=src
-```
-
-### Integration Tests
-
-```bash
-pytest tests/integration -v
+source venv/bin/activate
+make test-unit        # Lambda unit tests
+make test-ui          # UI tests (Node 20+)
+make coverage-new     # coverage of changed lines, same gate as SonarCloud
 ```
 
 ### Manual Testing
 
-Test the full RAG pipeline:
+After a deploy, connect a repo to a workspace, run **Sync now**, then ask a question:
 
 ```bash
-# 1. Ingest knowledge
-aws lambda invoke --function-name prd-outcome-ops-ai-assist-ingest-docs response.json
-
-# 2. Generate code maps
-aws lambda invoke --function-name prd-outcome-ops-ai-assist-generate-code-maps response.json
-
-# 3. Query knowledge base
 outcome-ops-assist "How should I structure a new Lambda handler?"
+outcome-ops-assist "Show me examples of database query patterns" --topK 10
 ```
+
+**See:** [CLI Usage Guide](cli-usage.md) for complete documentation and examples
 
 ---
 
@@ -693,87 +576,50 @@ outcome-ops-assist "Show me examples of database query patterns" --topK 10
 
 **See:** [CLI Usage Guide](cli-usage.md) for complete documentation and examples
 
-### Add a New Repository to Ingest
+### Add a New Repository
 
-1. Add to `terraform/prd.tfvars`:
-   ```hcl
-   repos_to_ingest = [
-     {
-       name  = "outcome-ops-analytics"
-       owner = "bcarpio"
-       type  = "application"
-     }
-   ]
-   ```
-
-2. Redeploy Lambda:
-   ```bash
-   cd terraform && terraform apply
-   ```
-
-3. Trigger ingestion manually or wait for scheduled run
+1. Make sure the GitHub App is installed on the repository (or the GitLab or Azure DevOps connection can see it).
+2. Add the repository to a workspace in the UI.
+3. The first sync runs on the schedule, or click **Sync now**. It ingests the repo's docs and generates code maps for every code unit.
 
 ### Create a New ADR
 
-1. Create file in `docs/adr/ADR-NNN-title.md`
-2. Follow the template in docs/adr/TEMPLATE.md
-3. Commit to main
-4. Next ingest cycle picks it up automatically
+1. Create `docs/adr/ADR-NNN-title.md` in a connected repo, following `docs/adr/TEMPLATE.md`
+2. Commit to the repo's default branch
+3. The next sync ingests it
 
 ### Update an Existing Pattern
 
-1. Update the ADR or code
-2. Commit to main
-3. Trigger code map regeneration:
-   ```bash
-   aws lambda invoke \
-     --function-name prd-outcome-ops-ai-assist-generate-code-maps \
-     --payload '{"repos": ["outcome-ops-ai-assist"]}' \
-     response.json
-   ```
+1. Update the ADR or the code and commit to the default branch.
+2. The next sync re-ingests changed docs and re-summarizes the code units whose files changed.
 
----
+A sync does not regenerate code units whose files did not change. There is no supported way yet to force a full code-map regeneration for one repository (tracked in [#69](https://github.com/bcarpio/outcome-ops-ai-assist/issues/69)).
 
 ## Troubleshooting
 
 ### Knowledge base returns no results
 
-1. Check ingestion completed:
+1. Check that the repo or connection synced: its last sync status in the UI, or the sync Lambda's logs:
    ```bash
-   aws logs tail /aws/lambda/prd-outcome-ops-ai-assist-ingest-docs --follow
+   aws logs tail /aws/lambda/prd-outcome-ops-ai-assist-github-sync --since 1h
    ```
 
-2. Verify embeddings exist:
+2. Check that documents were embedded:
    ```bash
-   # Check S3 Vectors index has vectors
-   aws s3vectors list-vectors \
-     --vector-bucket-name prd-outcome-ops-ai-assist-vectors \
-     --index-name knowledge-base \
-     --max-results 10
+   aws logs tail /aws/lambda/prd-outcome-ops-ai-assist-process-documents --since 1h
    ```
 
-3. Re-trigger ingestion if needed
+3. Confirm you are querying the workspace the repo belongs to (`list_workspaces` over MCP). An unknown workspace id returns "No relevant documents found", not an error.
 
 ### Code generation feels off-pattern
 
-1. Check if code map is current:
-   ```bash
-   aws lambda invoke \
-     --function-name prd-outcome-ops-ai-assist-generate-code-maps \
-     --payload '{"repos": ["outcome-ops-ai-assist"]}' \
-     response.json
-   ```
-
-2. Review and update relevant ADRs for clarity
-
-3. Add code examples to ADRs showing expected patterns
+1. Check that the code map is current: the repo's last sync in the UI, and `process-batch-summary` logs for that repo.
+2. Review and update relevant ADRs for clarity.
+3. Add code examples to ADRs showing expected patterns.
 
 ### Bedrock API throttling
 
-The system uses SQS FIFO queue to prevent throttling:
-- Each batch processes sequentially
-- Max 100k tokens per minute respected
-- Failed batches go to DLQ for retry
+Code-map and document work runs through SQS queues with capped Lambda concurrency, so bursts queue instead of hitting Bedrock limits. Failed messages retry and then land in each queue's DLQ.
 
 Check queue depth:
 ```bash
@@ -789,15 +635,14 @@ aws sqs get-queue-attributes \
 ### Adding New Lambda Functions
 
 1. Create handler in `lambda/my-handler/`
-2. Add Terraform in `terraform/`
+2. Add Terraform in `terraform/`, with the secondary-region mirror (`make check-ha-parity`)
 3. Add tests in `lambda/tests/unit/`
-4. Update allowlist if needed
-5. Deploy via Terraform
+4. Deploy with a full `terraform apply`
 
 ### Modifying Knowledge Base Schema
 
-1. Update DynamoDB table schema in Terraform
-2. Re-ingest data if schema changed
+1. Update the table or index in Terraform
+2. Re-sync the affected repos or connections if stored data must change
 3. Test with existing queries
 
 ---
@@ -815,7 +660,7 @@ aws sqs get-queue-attributes \
 ## External Resources
 
 - **AWS Bedrock Documentation**: https://docs.aws.amazon.com/bedrock/
-- **Claude Sonnet 4.5**: https://www.anthropic.com/claude
+- **Anthropic Claude**: https://www.anthropic.com/claude
 - **Terraform AWS Lambda Module**: https://registry.terraform.io/modules/terraform-aws-modules/lambda/aws/
 
 <!-- Confluence sync -->

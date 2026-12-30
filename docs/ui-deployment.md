@@ -71,7 +71,7 @@ The customer is responsible for:
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| `deploy_ui` | bool | false | Deploy Fargate + ALB infrastructure |
+| `deploy_ui` | bool | true | Deploy Fargate + ALB infrastructure (set `false` with `mcp_server_enabled = false` for a headless deploy) |
 | `ui_vpc_id` | string | "" | VPC ID for UI deployment |
 | `ui_private_subnet_ids` | list(string) | [] | Subnet IDs for Fargate and ALB |
 | `ui_container_image` | string | "" | ECR image URI for the chat UI container |

@@ -56,7 +56,7 @@ Sends to the `github-sync` standard queue:
 
 ```json
 {
-  "workspace_id": "B1MgdLzM1j0YeyAqCWbyxg",
+  "workspace_id": "ws_example_id",
   "repo_name": "owner/repo-name",
   "installation_id": "12345",
   "trigger": "scheduled"
