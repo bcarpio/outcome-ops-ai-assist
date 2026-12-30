@@ -1905,20 +1905,7 @@ def handle_get_coding_standards(params, email):
         return {"error": "topic is required"}
 
     query = f"What are our standards and best practices for {topic}?"
-    workspace_ids, deny = _resolve_search_scope(params.get("workspace_id"), email)
-    if deny is not None:
-        return deny
-
-    top_k = _bounded_int(params.get("top_k"), DEFAULT_TOP_K, 1, MAX_TOP_K)
-    max_tokens = _bounded_int(
-        params.get("max_tokens"), DEFAULT_MAX_TOKENS, 1, MAX_MAX_TOKENS
-    )
-    min_score = _bounded_float(params.get("min_score"), DEFAULT_MIN_SCORE, 0.0, 1.0)
-
-    results = search_knowledge_base(
-        query, workspace_ids=workspace_ids, top_k=top_k, min_score=min_score
-    )
-    return {"text": format_results(results, query=query, max_tokens=max_tokens)}
+    return handle_query_knowledge_base({**params, "query": query}, email)
 
 
 # ============================================================================
