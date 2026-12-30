@@ -126,6 +126,24 @@ class TestGenerateArchitecturalSummary:
 
     @patch.object(rsh, 'invoke_model')
     @patch.object(rsh, 'log_audit_entry')
+    def test_prompt_carries_literal_and_outcome_discipline(self, mock_audit, mock_invoke):
+        """ADR-027 v1.3 (#52): the architectural summary appends the same
+        discipline block, including the distinct-outcome rule."""
+        from shared.model_client_types import Response, StopReason, Usage
+        mock_invoke.return_value = Response(
+            text="Summary",
+            content_blocks=[{"text": "Summary"}],
+            usage=Usage(input_tokens=10, output_tokens=5),
+            stop_reason=StopReason.END_TURN,
+        )
+        rsh.generate_architectural_summary("test-repo", "application", ["a.py"])
+        prompt = mock_invoke.call_args.kwargs["messages"][0]["content"][0]["text"]
+        assert "LITERAL-VALUE DISCIPLINE" in prompt
+        assert "OUTCOMES" in prompt
+        assert "No hedged guesses" in prompt
+
+    @patch.object(rsh, 'invoke_model')
+    @patch.object(rsh, 'log_audit_entry')
     def test_handles_dict_file_format(self, mock_audit, mock_invoke):
         """Test summary generation with dict file format (legacy)."""
         from shared.model_client_types import Response, StopReason, Usage

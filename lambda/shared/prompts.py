@@ -65,7 +65,7 @@ ALLOWED — you SHOULD include these structural NAMES; they are language-agnosti
 - Datastore SCHEMA FIELD names (the names of columns / attributes / NewImage fields / DTO members). The names are structural; only the values stored in those fields are forbidden.
 - Event / record schema field names (e.g. an event with `status` / `lambda_name` / `model_id` fields). The field name is structural; the exact string content of those fields is forbidden.
 - THAT a unit reads or writes a datastore, calls an external system, or emits an event.
-- Outcome categories (success path vs failure / error path) — without exact codes or messages.
+- Outcome categories (success path vs failure / error path) — without exact codes or messages. See OUTCOMES below: each distinct outcome is its own item.
 - Control flow and how units relate to one another.
 
 Examples:
@@ -79,7 +79,17 @@ Examples:
 
 Do NOT emit a placeholder, example, or templated form of an exact identifier shape (e.g. don't write `SOMEPREFIX#{id}` to "illustrate" a key shape). A guessed shape is still a wrong literal, even with a caveat. Describe the key's role and parts in words instead (e.g. "keyed by the JTI").
 
-If an exact value matters to the reader, write "(see source)" — never invent or approximate a literal to fill a gap. Omit it."""
+If an exact value matters to the reader, write "(see source)" — never invent or approximate a literal to fill a gap. Omit it.
+
+OUTCOMES — every distinct outcome is a structural fact to KEEP, one item each:
+- List each error or early-exit branch and each success shape as its own item. Two branches that produce different responses, raise different exceptions, or that a caller can tell apart are TWO outcomes, even when they look alike. Never merge them into one ("invalid or already used").
+- Describe each outcome by its ROLE and the CONDITION that triggers it, without the exact code, status, or message.
+- No hedged guesses. Never write "or similar", "something like", "kind of", "some sort of", or "probably" about an outcome. If you cannot describe one precisely from the source, name the branch and write "(see source)" for it.
+
+Example, a verify handler with three error branches and one success shape:
+- ✓ "Outcomes: (1) a token that fails signature or expiry checks gets the invalid-or-expired error; (2) a token that was already redeemed gets a separate already-used error, distinct from (1) so the client can show a different message; (3) an invitation that no longer exists gets an invite-not-found error; (4) on success, returns an access token and the user's profile."
+- ✗ "Returns an error if the token is invalid or already used." (two distinct outcomes merged into one)
+- ✗ "May return some kind of invite error or similar." (hedged guess; describe the branch or write "(see source)")"""
 
 
 # RFC 2119 requirement strength guidance
