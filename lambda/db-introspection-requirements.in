@@ -28,3 +28,6 @@ PyYAML==6.0.3
 # explicitly here to force a patched floor across both image builds.
 pyjwt==2.15.0
 urllib3==2.8.0
+# pyarrow via databao-context-engine (>=19.0.1): CRITICAL Brotli decoder
+# out-of-bounds write fixed in 26.0.1.
+pyarrow==26.0.1
