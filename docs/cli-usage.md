@@ -51,7 +51,8 @@ outcome-ops-assist --help
 The CLI supports multiple modes:
 - **Knowledge base queries** (default) - Ask questions about standards and patterns
 - **PR analysis** (`analyze-pr` command) - Run AI-powered checks on GitHub PRs
-- **Documentation ingestion** (`ingest-docs` command) - Populate the knowledge base
+
+The CLI does not ingest anything. The knowledge base is filled by workspace syncs (see [Documentation Ingestion](#documentation-ingestion)).
 
 ### Knowledge Base Query
 
@@ -264,112 +265,16 @@ jobs:
 
 ## Documentation Ingestion
 
-The `ingest-docs` command populates the knowledge base with documentation from configured repositories.
+Ingestion is not a CLI command. Repositories and other sources are
+connected to a **workspace** in the UI, and each connection syncs on a
+schedule or immediately with **Sync now**. A repo sync ingests its
+documentation (ADRs, READMEs, `docs/**/*.md`) and generates code maps;
+later syncs process only what changed since the last completed one.
 
-### How It Works
-
-1. **Invokes `ingest-docs` Lambda** - Fetches documentation from GitHub repositories
-2. **Processes documents** - Ingests ADRs, READMEs, and technical docs
-3. **Generates embeddings** - Creates vector embeddings using Bedrock Titan
-4. **Stores in knowledge base** - Saves to DynamoDB and S3 for semantic search
-
-### Usage
-
-```bash
-# Ingest all configured repositories
-outcome-ops-assist ingest-docs
-
-# Ingest specific repository only
-outcome-ops-assist ingest-docs outcome-ops-ai-assist
-
-# Specify environment
-outcome-ops-assist ingest-docs --env prd
-
-# Ingest specific repo in production
-outcome-ops-assist ingest-docs my-repo --env prd
-```
-
-### Output
-
-**Full ingestion:**
-```
-📚 Ingesting documentation...
-Environment: dev
-Repositories: All configured repos
-
-✅ Documentation ingestion complete
-
-Repositories processed: 2
-Total documents ingested: 15
-```
-
-**Single repository:**
-```
-📚 Ingesting documentation...
-Environment: dev
-Repository: outcome-ops-ai-assist
-
-✅ Documentation ingestion complete
-
-Repositories processed: 1
-Total documents ingested: 8
-```
-
-### What Gets Ingested
-
-The command ingests documentation from repositories configured in `terraform/{env}.tfvars`:
-
-**From all repos:**
-- ADRs (Architecture Decision Records) - `docs/adr/*.md`
-- READMEs - `README.md`, `docs/README.md`
-
-**From application repos:**
-- Lambda documentation - `docs/lambda-*.md`
-- Architecture docs - `docs/architecture.md`
-- Deployment guides - `docs/deployment.md`
-
-### When to Use
-
-```bash
-# Initial setup - populate knowledge base
-outcome-ops-assist ingest-docs
-
-# After updating ADRs or documentation
-outcome-ops-assist ingest-docs outcome-ops-ai-assist
-
-# After onboarding a new repository
-# (first add to terraform/{env}.tfvars, deploy, then ingest)
-outcome-ops-assist ingest-docs new-repo-name
-
-# Scheduled refresh (automated via EventBridge)
-# No manual action needed - runs hourly by default
-```
-
-### Error Handling
-
-**Lambda not found:**
-```bash
-$ outcome-ops-assist ingest-docs
-❌ Error: Failed to invoke Lambda function: prd-outcome-ops-ai-assist-ingest-docs
-Make sure the function exists and you have permissions to invoke it
-```
-
-**Repository not in allowlist:**
-```bash
-# The Lambda will log a warning and process 0 repos if the requested
-# repo is not in the configured allowlist (terraform/{env}.tfvars)
-```
-
-### Related Commands
-
-Use with Makefile for convenience:
-```bash
-# Ingest specific repository
-make ingest-docs-repo REPO=outcome-ops-ai-assist
-
-# Set environment
-ENVIRONMENT=prd make ingest-docs-repo REPO=my-repo
-```
+To add a repository: install the GitHub App on it (or set up the GitLab or
+Azure DevOps connection), add it to a workspace, then run **Sync now**.
+See [Technical Reference](technical-reference.md#1-knowledge-base-ingestion)
+for how the pipeline works.
 
 ## Common Use Cases
 
@@ -564,12 +469,7 @@ Make sure the function exists and you have permissions to invoke it
 ```
 
 **Possible causes:**
-1. **Knowledge base is empty** - Run ingestion:
-   ```bash
-   aws lambda invoke \
-     --function-name prd-outcome-ops-ai-assist-ingest-docs \
-     response.json
-   ```
+1. **Knowledge base is empty** - Check that the workspace's repos have synced (last sync status in the UI), or run **Sync now** on them.
 
 2. **Vector search returned no results** - Try:
    - Rephrasing your question

@@ -24,11 +24,11 @@ ADRs are the primary input to the knowledge base. When you run the ingestion pip
 ```
 docs/adr/*.md
     ↓
-[ingest-docs Lambda]
+[repo sync → file-ingestion → process-documents]
     ↓
 Generate embeddings via Bedrock
     ↓
-Store in DynamoDB with metadata
+Store in S3 Vectors with metadata
     ↓
 Available for Claude queries + code generation
 ```
@@ -174,28 +174,15 @@ When you discover a better pattern:
 
 ### 7. Ingesting Your ADRs
 
-ADRs are ingested automatically when you deploy:
+ADRs are ingested automatically; no deploy is needed. Once the repository is connected to a workspace, its next sync (scheduled,
+or **Sync now** in the UI) ingests `docs/adr/` with the rest of the repo's
+documentation: `file-ingestion` writes the files to the knowledge-base
+bucket and `process-documents` embeds them into S3 Vectors, where chat, the
+MCP server and PR checks can retrieve them.
 
-```bash
-# In your infrastructure
-cd terraform
-terraform apply -var-file=prd.tfvars
-```
-
-The ingest-docs Lambda:
-1. Scans `docs/adr/` in your repository
-2. Reads all markdown files
-3. Generates embeddings via AWS Bedrock
-4. Stores in DynamoDB knowledge base
-5. Makes available for Claude queries
-
-To manually re-ingest:
-
-```bash
-aws lambda invoke \
-  --function-name prd-outcome-ops-ai-assist-ingest-docs \
-  response.json
-```
+(This ADR originally described an `ingest-docs` Lambda that stored
+embeddings in DynamoDB. That Lambda was later replaced by the sync and
+ingestion Lambdas above, and embeddings moved to S3 Vectors.)
 
 ### 8. Example: Starting Your ADRs
 

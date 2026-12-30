@@ -254,7 +254,7 @@ Per AWS Bedrock's data privacy policy: customer prompts and completions are not 
 |---|---|---|
 | Human-in-the-loop code review | All generated code delivered as PRs requiring human approval | `lambda/generate-code/handler.py` |
 | Advisory-only chat | Chat responses are guidance, not autonomous actions | `lambda/chat/handler.py` |
-| Admin-controlled ingestion | Organizations configure which sources are ingested | Terraform `repos_to_ingest` variable |
+| Admin-controlled ingestion | Organizations configure which sources are ingested | Workspace connections and repository lists, managed by workspace admins in the UI (`lambda/workspace-management/handler.py`) |
 
 ---
 

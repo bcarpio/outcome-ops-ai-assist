@@ -19,7 +19,7 @@ github-sync               <-- This Lambda
     |
     +-- Application repos --> (SQS: repo-summaries FIFO queue) --> process-repo-summary
     |
-    +-- Standards repos ----> (SQS: file-ingestion queue) --> ingest-docs
+    +-- Standards repos ----> (SQS: file-ingestion queue) --> file-ingestion --> process-documents
 ```
 
 ## Trigger
@@ -179,5 +179,5 @@ aws logs tail /aws/lambda/prd-outcome-ops-ai-assist-github-sync --follow
 - **SQS queue**: `terraform/lambda-github.tf` (github_sync standard queue)
 - **Producer**: `docs/lambda-github-scheduler.md`
 - **Consumer (application)**: `docs/lambda-process-repo-summary.md`
-- **Consumer (standards)**: `docs/lambda-ingest-docs.md`
+- **Consumer (standards)**: `lambda/file-ingestion/handler.py`, then `lambda/process-documents/handler.py`
 - **Pipeline end**: `docs/lambda-process-batch-summary.md`
