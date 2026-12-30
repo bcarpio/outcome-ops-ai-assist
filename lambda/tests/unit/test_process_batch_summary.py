@@ -1276,6 +1276,11 @@ def test_build_batch_prompt_appends_literal_discipline():
         "totally-unknown-type", "owner/repo", "grp", "<<files>>"
     )
     assert "LITERAL-VALUE DISCIPLINE" in fallback
+    # ADR-027 v1.3 (#52): the distinct-outcome and no-hedge rules ride
+    # the same block into both the known and the fallback prompt.
+    for p in (prompt, fallback):
+        assert "OUTCOMES" in p
+        assert "No hedged guesses" in p
 
 
 def _fact(kind, src, tgt, fp, line):

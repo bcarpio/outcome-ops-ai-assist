@@ -59,6 +59,11 @@ to every code-map generation prompt, and lower generation temperature.
   independently corroborated by the symbol graph.
 - **Never invent.** If an exact value matters, write "(see source)" —
   never fill a gap with a plausible constant or key name.
+- **One item per outcome (v1.3).** Every distinct outcome (each error or
+  early-exit branch, each success shape) is listed separately, by its
+  role and trigger condition, with no exact code. Hedged guesses ("or
+  similar", "something like", "kind of") are forbidden; an outcome the
+  summarizer cannot describe precisely is named and marked "(see source)".
 - **Lower generation temperature** 0.3 → 0.1 in both summarizers — cuts
   the value/identifier hallucination at the source.
 - **The discipline overrides** the existing prompt bodies that ask for
@@ -187,5 +192,31 @@ Version History:
   instructions ABOVE were already asking for structural names —
   signature, field names, schema. They were never in conflict with
   the discipline; only the wording made it look like they were.
+
+- v1.3 (2026-11-25): Every distinct outcome is its own item, described
+  by role and trigger condition; hedged guesses are forbidden and an
+  imprecise outcome is marked "(see source)". Adds an OUTCOMES section
+  and a few-shot example to the discipline block (#52).
+
+  **Rationale (v1.3).** A chat answer about a magic-link verify handler
+  got two error outcomes wrong although the handler had not changed since
+  its code-map was built. The summary was lossy when written: it merged
+  the "already used" error into the generic "invalid or expired" one, and
+  described a third outcome as "kind of new-org or similar". Neither is a
+  literal problem: the categories were already listed as structural facts
+  to keep, but the wording did not say that each distinct branch needs
+  its own entry. Code-maps are boosted over docs in retrieval (ADR-033),
+  so a lossy code-map wins more often, and a merged outcome hides exactly
+  the distinction a caller cares about. The exact codes still come from
+  source at answer time (ADR-030), not from the summary.
+
+  Same approach as v1.2: wording plus positive and negative examples, no
+  per-model branching. The examples must follow the rule themselves. A
+  draft whose good example merged an expired token with a bad signature
+  into one "invalid-or-expired" item was copied almost word for word
+  into a live code-map, so the good example lists them separately and a
+  bad example shows that merge. Existing code-maps keep the v1.2 wording until
+  they are regenerated; a regeneration is a full regen and runs only with
+  the owner's explicit approval.
 
 <!-- Confluence sync -->

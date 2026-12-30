@@ -678,6 +678,49 @@ class TestCodeMapLiteralDiscipline:
         assert "overrides any instruction" not in d
         assert "refines" in d
 
+    def test_discipline_lists_each_distinct_outcome(self):
+        # v1.3 (#52): a regenerated auth code-map merged "already used"
+        # into the generic invalid-or-expired error. Outcome categories
+        # are structural facts to keep, one item per distinct branch.
+        d = CODE_MAP_LITERAL_DISCIPLINE
+        assert "OUTCOMES" in d
+        assert "its own item" in d
+        assert "Never merge them into one" in d
+        assert "ROLE and the CONDITION" in d
+
+    def test_discipline_forbids_hedged_outcome_guesses(self):
+        # v1.3 (#52): "kind of new-org or similar" was a guess. An
+        # imprecise outcome is named and marked "(see source)" instead.
+        d = CODE_MAP_LITERAL_DISCIPLINE
+        assert "No hedged guesses" in d
+        for hedge in ('"or similar"', '"something like"', '"kind of"'):
+            assert hedge in d
+        assert 'write "(see source)" for it' in d
+
+    def test_discipline_carries_outcome_few_shot(self):
+        # Wording plus examples, no per-model branching (ADR-027 v1.2).
+        d = CODE_MAP_LITERAL_DISCIPLINE
+        assert "four error branches" in d
+        assert "distinct from (1) and (2)" in d
+        assert "(two distinct outcomes merged into one)" in d
+        assert "(hedged guess;" in d
+        # The outcome example names roles, never an exact code.
+        example = d[d.index("Example, a verify handler"):]
+        for literal in ("401", "403", "409", "TOKEN_USED", "INVALID_TOKEN"):
+            assert literal not in example
+
+    def test_outcome_few_shot_keeps_expiry_and_signature_apart(self):
+        # The good example must not itself merge expiry with a bad
+        # signature: the model copied the v1.3 draft's merged
+        # "invalid-or-expired" item verbatim into a live code-map.
+        d = CODE_MAP_LITERAL_DISCIPLINE
+        example = d[d.index("Example, a verify handler"):]
+        good = example.split("\n- ✗", 1)[0]
+        assert "invalid-or-expired" not in good
+        assert "an expired token gets an expired error of its own" in good
+        assert "bad signature or the wrong purpose" in good
+        assert '"An invalid or expired token gets the invalid-or-expired error."' in example
+
 
 class TestSourceLinesGroundingRules:
     """ADR-030 v1.2 -- exact values come from attached SOURCE LINES, never
