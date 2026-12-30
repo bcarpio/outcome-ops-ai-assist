@@ -109,7 +109,7 @@ Search the knowledge base for organizational standards, ADRs, code patterns, and
 
 **Parameters:**
 - `query` (required): The question or topic to search for
-- `workspace_id` (optional): Scope the search to a specific workspace
+- `workspace_id` (optional): Scope the search to one workspace you can read (a member, shared or global workspace). Omitted, the search covers your workspaces, workspaces shared with them, and every global workspace.
 
 **Example:** `"What are our Terraform module standards?"`
 
@@ -132,7 +132,7 @@ Convenience wrapper that formulates queries optimized for retrieving coding stan
 
 **Parameters:**
 - `topic` (required): The topic (e.g., "Lambda handlers", "Terraform modules", "testing")
-- `workspace_id` (optional): Scope the search to a specific workspace
+- `workspace_id` (optional): Scope the search to one workspace you can read (a member, shared or global workspace). Omitted, the search covers your workspaces, workspaces shared with them, and every global workspace.
 
 ### Symbol-graph query tools
 

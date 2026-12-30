@@ -490,8 +490,10 @@ generation).
   visibility to another (search-shareable but not editable).
 - **Global workspaces** — org-admin-set bidirectional scope flag
   (`is_global=true`). Content in a global workspace shows up in
-  every user's chat retrieval + every PR check's standards
-  retrieval, AND global-workspace members get implicit read access
+  every user's chat retrieval, every PR check's standards
+  retrieval, and every MCP search's default scope
+  (`query_knowledge_base`, `get_coding_standards`, `search_hybrid`;
+  ADR-037 v1.3), AND global-workspace members get implicit read access
   on every other workspace when querying from the global one. The
   same flag applies to MCP servers, mirroring the workspace pattern.
   Rendered in the workspace-create / MCP-create UI for org admins

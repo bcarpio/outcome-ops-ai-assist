@@ -128,7 +128,7 @@ that yields the `workspace_id` values every other tool needs.
 ```
 
 The `is_global` flag marks workspaces whose content is available in
-every user's chat and PR-check retrieval scope across the deployment.
+every user's chat, PR-check and MCP search scope across the deployment.
 An external agent can use this signal to reason about
 cross-workspace applicability — a `Global` workspace's ADRs apply
 to the whole portfolio, not just its own members.
@@ -187,7 +187,7 @@ summaries surface here when relevant).
 |---|---|---|---|
 | `resource_type` | `"knowledge"` | yes | — |
 | `query` | string | yes | — |
-| `workspace_id` | string | no | all accessible workspaces |
+| `workspace_id` | string | no | your own and shared workspaces plus every global workspace |
 | `top_k` | integer | no | 5 (clamp 1–20) |
 | `max_tokens` | integer | no | 4000 (clamp 1–16000) |
 | `min_score` | number | no | 0.0 (clamp 0.0–1.0) |
@@ -222,7 +222,7 @@ the same retrieval against a standards-shaped query.
 |---|---|---|---|
 | `resource_type` | `"coding_standards"` | yes | — |
 | `topic` | string | yes | — |
-| `workspace_id` | string | no | all accessible workspaces |
+| `workspace_id` | string | no | your own and shared workspaces plus every global workspace |
 | `top_k` / `max_tokens` / `min_score` | — | no | same defaults as `knowledge` |
 
 **Output:** identical shape to `knowledge`.
