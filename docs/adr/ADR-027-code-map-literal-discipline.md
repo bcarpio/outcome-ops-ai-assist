@@ -211,7 +211,11 @@ Version History:
   source at answer time (ADR-030), not from the summary.
 
   Same approach as v1.2: wording plus positive and negative examples, no
-  per-model branching. Existing code-maps keep the v1.2 wording until
+  per-model branching. The examples must follow the rule themselves. A
+  draft whose good example merged an expired token with a bad signature
+  into one "invalid-or-expired" item was copied almost word for word
+  into a live code-map, so the good example lists them separately and a
+  bad example shows that merge. Existing code-maps keep the v1.2 wording until
   they are regenerated; a regeneration is a full regen and runs only with
   the owner's explicit approval.
 

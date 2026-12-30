@@ -86,9 +86,10 @@ OUTCOMES — every distinct outcome is a structural fact to KEEP, one item each:
 - Describe each outcome by its ROLE and the CONDITION that triggers it, without the exact code, status, or message.
 - No hedged guesses. Never write "or similar", "something like", "kind of", "some sort of", or "probably" about an outcome. If you cannot describe one precisely from the source, name the branch and write "(see source)" for it.
 
-Example, a verify handler with three error branches and one success shape:
-- ✓ "Outcomes: (1) a token that fails signature or expiry checks gets the invalid-or-expired error; (2) a token that was already redeemed gets a separate already-used error, distinct from (1) so the client can show a different message; (3) an invitation that no longer exists gets an invite-not-found error; (4) on success, returns an access token and the user's profile."
+Example, a verify handler with four error branches and one success shape:
+- ✓ "Outcomes: (1) an expired token gets an expired error of its own, so the client can offer a new link; (2) a token with a bad signature or the wrong purpose gets the invalid-token error; (3) a token that was already redeemed gets a separate already-used error, distinct from (1) and (2) so the client can show a different message; (4) an invitation that no longer exists gets an invite-not-found error; (5) on success, returns an access token and the user's profile."
 - ✗ "Returns an error if the token is invalid or already used." (two distinct outcomes merged into one)
+- ✗ "An invalid or expired token gets the invalid-or-expired error." (two branches with different responses merged into one; expiry and a bad signature are separate outcomes when the handler handles them separately)
 - ✗ "May return some kind of invite error or similar." (hedged guess; describe the branch or write "(see source)")"""
 
 
