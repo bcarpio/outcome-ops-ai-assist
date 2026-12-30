@@ -84,7 +84,7 @@ correct. Audit completeness is a hard gate, not aspirational.
 
 ## Validation 1 — Internal-symbol caller query (the disproof case)
 
-**Workspace**: `Engineering` (`B1MgdLzM1j0YeyAqCWbyxg`) on dev or prd.
+**Workspace**: `Engineering` (use its id from `list_workspaces`) on dev or prd.
 
 **Input** — paste into chat:
 
@@ -595,7 +595,7 @@ Deletes of already-gone items are 404-silent.
    ```
    mcp__outcomeops__find_callers(
        symbol_id="python:lambda.database-integration.handler::log_audit_entry",
-       workspace_id="B1MgdLzM1j0YeyAqCWbyxg"
+       workspace_id="<Engineering workspace id from list_workspaces>"
    )
    ```
 

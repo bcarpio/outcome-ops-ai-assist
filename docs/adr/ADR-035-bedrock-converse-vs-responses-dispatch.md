@@ -376,8 +376,8 @@ All five criteria demonstrated on live infrastructure:
    workspace prefix. Zero `ValidationException`.
 
 3. **Non-streaming Claude regression on prd:** same repo, same SHA,
-   generated 40 code-map units on prd (`WS#B1MgdLzM1j0YeyAqCWbyxg`,
-   us-west-2). Identical ledger shape, 0 failures, 178 vectors landed
+   generated 40 code-map units on prd (the Engineering
+   workspace, us-west-2). Identical ledger shape, 0 failures, 178 vectors landed
    under the workspace prefix.
 
 4. **Streaming GPT-5.5 in openai chat UI (with tool call):** opened

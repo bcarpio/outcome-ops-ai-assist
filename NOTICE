@@ -9,7 +9,7 @@ Licensed under the Apache License, Version 2.0 (see the LICENSE file).
 ==============================================================================
 
 This product includes software from JetBrains' Databao Context Engine
-(https://github.com/JetBrains/databao-context-engine), licensed under the
+(https://pypi.org/project/databao-context-engine/), licensed under the
 Apache License, Version 2.0 and Additional Terms and Conditions (see the
 upstream LICENSE.md for the full text).
 

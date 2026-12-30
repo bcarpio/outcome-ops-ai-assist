@@ -52,6 +52,10 @@ jobs:
         # anything. Stage the whole tree against an empty root commit so
         # every tracked file is checked, with .talismanrc (reviewed
         # allowlist, threshold: high) applied. A finding fails the job.
+        #
+        # Below-threshold (low/medium) findings never fail the job and run
+        # to thousands of lines, so they are suppressed: only the count is
+        # printed, plus the Report section that lists failing findings.
         run: |
           git config user.name ci
           git config user.email ci@example.invalid
@@ -60,7 +64,11 @@ jobs:
           git commit -q --allow-empty -m "empty root for scanning"
           git add -A
           echo "Scanning $(git diff --cached --name-only | wc -l) files"
-          talisman --githook pre-commit
+          rc=0
+          talisman --githook pre-commit > "${RUNNER_TEMP}/talisman.txt" 2>&1 || rc=$?
+          echo "Suppressed $(grep -cE '\| (low|medium) +\|' "${RUNNER_TEMP}/talisman.txt" || true) below-threshold findings"
+          sed -n '/Talisman Report/,$p' "${RUNNER_TEMP}/talisman.txt"
+          exit "$rc"
 
   workflow-security:
     name: Lint GitHub Actions workflows (zizmor)

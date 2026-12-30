@@ -114,13 +114,10 @@ Just like ADRs made best practices automatic at Comcast.
 
 **OutcomeOps makes the right code patterns the easy path.**
 
-## The Results: Production-Tested at Scale
+## The Results on My Own Platform
 
 Using OutcomeOps on my own generative AI platform:
 
-- **16-hour tasks → 15 minutes**
-- **$2-$4 per feature** (Bedrock API costs)
-- **100-200x ROI** on engineering time
 - **45+ API endpoints** generated following consistent patterns
 - **Closed beta in 25 days** - Would have taken months without OutcomeOps
 

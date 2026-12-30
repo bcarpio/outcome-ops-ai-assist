@@ -9,6 +9,11 @@ OutcomeOps uses pluggable backends to support different programming languages an
 - **generate-code-maps**: Discovers code units and generates summaries
 - **generate-code**: Generates code from plans using LLM
 
+(The `generate-code-maps` Lambda was later removed. Its discovery backends
+now live in `lambda/process-repo-summary/backends/` with the same names,
+and summaries are written by `process-batch-summary`. The naming decision
+below is unchanged.)
+
 Users configure which backend to use via `.outcomeops.yaml`:
 
 ```yaml

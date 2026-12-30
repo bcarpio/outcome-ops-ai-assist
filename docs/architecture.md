@@ -17,7 +17,7 @@ OutcomeOps applies **Context Engineering** to AI-assisted development: give AI a
 - Retrieve top-K documents by similarity
 
 **3. Generation Phase**
-- Pass query + retrieved context to Claude Sonnet 4.5
+- Pass query + retrieved context to the configured Bedrock chat model
 - Claude generates code using YOUR patterns
 - Returns implementation matching YOUR standards
 
@@ -33,9 +33,6 @@ OutcomeOps applies **Context Engineering** to AI-assisted development: give AI a
 
 **Context-engineered AI coding:**
 - AI queries YOUR patterns → Generates YOUR standard code → You review outcomes only
-
-**Result: 100-200x ROI, 16-hour tasks → 15 minutes**
-
 ---
 
 ## Detailed System Design
@@ -89,20 +86,14 @@ the chat router fans out in parallel based on the question shape.
 
 ### 1. Knowledge Base Ingestion
 
-**Lambda Function**: `ingest-docs` (runs hourly via EventBridge)
-
-Scans your repositories via GitHub API and ingests documentation:
+**Lambdas**: the per-source sync Lambdas (`github-sync`, `gitlab-sync`, `azure-devops-sync`, `confluence-sync` and the rest), `file-ingestion`, `process-documents`. Each connection syncs on a schedule or with **Sync now**.
 
 ```
-GitHub Repos (ADRs, READMEs, Docs)
-         ↓
-  [ingest-docs Lambda]
-         ↓
-Generate embeddings via Bedrock Titan v2
-         ↓
-Store embeddings in S3 Vectors
-         ↓
-Archive raw content in S3
+Workspace connection (repo, Confluence space, ...)
+         ↓  sync Lambda
+  [file-ingestion]  →  knowledge-base S3 bucket
+         ↓  S3 event
+  [process-documents]  →  embeddings (Bedrock)  →  S3 Vectors
          ↓
 Available for queries + code generation
 ```
@@ -161,7 +152,7 @@ Rerank candidates with Cohere Rerank 3.5 (cross-attention scoring)
          ↓
 Return top K documents by rerank relevance
          ↓
-Pass to Claude Sonnet 4.5 with context
+Pass to the configured Bedrock chat model with context
          ↓
 Claude generates answer grounded in YOUR patterns
 ```
@@ -188,7 +179,7 @@ Claude generates code using your patterns as context.
 4. You review for business logic; system ensures technical consistency
 
 **Handled by:**
-- Bedrock Claude Sonnet 4.5 model
+- The configured Bedrock model (`bedrock_advanced_model_id`)
 - RAG context from knowledge base
 - Your custom ADRs and patterns
 
@@ -198,40 +189,38 @@ Claude generates code using your patterns as context.
 
 | Component | Service | Purpose |
 |-----------|---------|---------|
-| **Compute** | Lambda | Serverless functions (ingest, query, generate) |
+| **Compute** | Lambda, Fargate | Lambdas for sync, ingestion, query and checks; Fargate for the chat UI and MCP server |
 | **Knowledge Base** | Bedrock (Titan v2 + Claude) | Embeddings + LLM for generation |
 | **Vector Storage** | S3 Vectors | Native vector database with cosine similarity search |
-| **State Tracking** | DynamoDB | Commit SHAs for incremental ingestion |
+| **State Tracking** | DynamoDB | Workspaces, per-pipeline commit SHAs, symbol graph, chat, audit |
 | **Document Archive** | S3 | Versioned storage of ingested documents |
-| **Configuration** | SSM Parameter Store | GitHub token, repo allowlist, service endpoints |
+| **Configuration** | SSM Parameter Store | Integration secrets (SecureString) and service endpoints |
 | **Encryption** | AWS KMS | Encrypt sensitive SSM parameters |
-| **Scheduling** | EventBridge | Hourly ingestion triggers |
+| **Scheduling** | EventBridge | Per-source sync schedules |
 | **Infrastructure** | Terraform | IaC for all AWS resources |
-| **Source Control** | GitHub API | Read-only repo access |
+| **Source Control** | GitHub App, GitLab, Azure DevOps | Read-only repo access per workspace connection |
 | **Monitoring** | CloudWatch | Logs, metrics, alarms |
 
 **Network:**
-- All AWS services in same region (no cross-region)
-- Lambda to GitHub via public internet (GitHub API)
+- Single region by default; optional active/passive secondary region (see [HA.md](HA.md))
+- Lambda to GitHub, GitLab and Azure DevOps over HTTPS
 - Lambda to Bedrock via AWS service endpoint
-- No public-facing endpoints (event-driven)
+- The chat UI and MCP server sit behind an ALB (internal by default, `ui_alb_internal`) with Azure AD sign-in; set `deploy_ui = false` and `mcp_server_enabled = false` for a headless deploy
 
 ## Data Flow
 
 ### Ingestion Pipeline
 
 ```
-1. EventBridge trigger
-   └→ ingest-docs Lambda
-      ├→ Load repos_allowlist from SSM
-      ├→ For each repo:
-      │  ├→ Fetch ADRs from GitHub API
-      │  ├→ Fetch READMEs from GitHub API
-      │  ├→ Fetch docs/* from GitHub API
-      │  ├→ Generate embeddings via Bedrock
-      │  ├→ Upload raw content to S3
-      │  └→ Store embeddings in S3 Vectors
-      └→ Return: { statusCode: 200, documents_ingested: N }
+1. Scheduler (EventBridge) or "Sync now"
+   └→ sync Lambda for the connection (github-sync, gitlab-sync, ...)
+      ├→ Read the repo tree at HEAD (GitHub App / GitLab / Azure DevOps token)
+      ├→ Docs (ADRs, READMEs, docs/**) → file-ingestion queue
+      │     └→ file-ingestion → S3 → process-documents → S3 Vectors
+      ├→ Code units → repo-summaries queue
+      │     └→ process-repo-summary → code-maps queue → process-batch-summary → S3 Vectors
+      ├→ Symbol graph update (supported languages)
+      └→ Each pipeline records its last completed commit (ADR-061)
 ```
 
 ### Query Pipeline

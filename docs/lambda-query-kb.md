@@ -353,7 +353,7 @@ print(f"Sources: {', '.join(body['sources'])}")
 
 **1. "No relevant documents found"**
 - Cause: Knowledge base empty or query too specific
-- Fix: Run ingest-docs Lambda, rephrase query
+- Fix: Check the workspace's repos have synced (or run **Sync now**), rephrase query
 
 **2. Timeout after 10 minutes**
 - Cause: Vector search or Claude API taking too long

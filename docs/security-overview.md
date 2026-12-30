@@ -435,8 +435,10 @@ Model access is granted through specific ARN-scoped IAM policies, not blanket Be
 | Lambda | Memory | Timeout | Purpose |
 |--------|--------|---------|---------|
 | chat-streaming | 1 GB | 900s | Streaming RAG chat (LWA) |
-| ingest-docs | 512 MB | 900s | Document ingestion from GitHub |
-| generate-code-maps | 512 MB | 900s | Code map generation |
+| file-ingestion | 512 MB | 300s | Normalizes synced documents into the knowledge-base bucket |
+| process-documents | 1 GB | 300s | Embeds documents into S3 Vectors |
+| process-repo-summary | 2 GB | 600s | Repo summary and code-unit discovery |
+| process-batch-summary | 2 GB | 900s | Code-unit summaries (code maps) |
 | generate-code | 512 MB | 900s | AI code generation pipeline |
 | query-kb | 256 MB | 30s | Knowledge base queries |
 | ask-claude | 256 MB | 120s | Direct Claude queries |
@@ -452,15 +454,17 @@ All Lambda functions have:
 
 ### SQS Queue Configuration
 
-All queues are FIFO with server-side encryption and dead letter queues:
+All queues use server-side encryption and dead letter queues. Most are
+standard queues; the ones that need ordering are FIFO:
 
 | Queue | Visibility Timeout | Max Retries | DLQ |
 |-------|-------------------|-------------|-----|
-| ingest-docs | 900s | 3 | Yes |
+| github-sync (and the other per-source sync queues) | 900s | 3 | Yes |
+| file-ingestion (FIFO) | 300s | 3 | Yes |
 | code-maps | 900s | 3 | Yes |
-| pr-checks | 720s | 3 | Yes |
-| code-generation | 900s | 4 | Yes |
-| repo-summaries | 600s | 3 | Yes |
+| pr-checks (FIFO) | 720s | 3 | Yes |
+| code-generation (FIFO) | 900s | 4 | Yes |
+| repo-summaries (FIFO) | 600s | 3 | Yes |
 
 ### S3 Bucket Security
 

@@ -29,12 +29,6 @@ AI generates generic code. You need code that matches **YOUR** standards.
 
 **The solution:** Give AI access to your organizational knowledge—ADRs, code-maps, architectural decisions—so it generates code that already matches your patterns.
 
-**The proof:**
-- 16-hour tasks → 15 minutes
-- $2-$4 per feature
-- 100-200x ROI
-- Production-tested at Fortune 500
-
 This is Context Engineering. This is OutcomeOps.
 
 [Learn more about the OutcomeOps Methodology →](https://www.outcomeops.ai)
@@ -172,7 +166,9 @@ Vector search is good at "how do we usually do this?" It cannot reliably answer 
 - ADRs or architectural docs (or we'll help you create them)
 - AWS CLI v2, Terraform 1.5+, and Docker installed
 - See [Getting Started](docs/getting-started.md) for the full prerequisite
-  list (VPC, domain/cert, Azure AD)
+  list (VPC, domain/cert, Azure AD). The chat UI and MCP server deploy by
+  default and need all three; for a headless deploy (CLI and PR checks
+  only) set both `deploy_ui = false` and `mcp_server_enabled = false`.
 
 **Ready to get started?**
 

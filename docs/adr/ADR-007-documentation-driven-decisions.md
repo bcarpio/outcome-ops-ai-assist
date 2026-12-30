@@ -236,8 +236,8 @@ When reviewing PRs, check:
 
 For ADRs to guide AI generation, they must be in the knowledge base:
 
-1. **Ingest ADRs** - Run `make ingest-docs` to add ADRs to vector DB
-2. **Update code maps** - Run `make generate-code-maps` after structure changes
+1. **Ingest ADRs** - Commit them to a repo connected to a workspace; the next sync ingests them
+2. **Update code maps** - Commit the code; the next sync re-summarizes the code units whose files changed
 3. **Verify searchability** - Query KB to confirm ADRs are retrievable
 4. **Monitor usage** - Check generate-code logs to see which ADRs are used
 

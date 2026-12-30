@@ -209,8 +209,11 @@ also lands on the audit row and (optionally) emails — see
 ## Under the hood
 
 The schema introspection engine is JetBrains' [Databao Context
-Engine](https://github.com/JetBrains/databao-context-engine) (Apache
-2.0). OutcomeOps wraps it in a thin helper module and runs it inside
+Engine](https://pypi.org/project/databao-context-engine/), licensed
+under Apache 2.0 plus JetBrains' Early Access Program terms (see the
+package's `LICENSE.md`). The EAP terms say the engine is experimental and
+not intended for production use, so review them before relying on
+database introspection in production. OutcomeOps wraps it in a thin helper module and runs it inside
 an AWS Lambda container image; it's a build-time dependency, not a
 runtime service. Attribution lives in the repository's
 [NOTICE](../NOTICE) file.

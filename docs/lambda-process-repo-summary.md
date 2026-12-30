@@ -11,7 +11,7 @@ This Lambda serves as the middle step in the workspace code maps pipeline, handl
 ## Pipeline Position
 
 ```
-github-sync OR generate-code-maps
+github-sync / gitlab-sync / azure-devops-sync
     |
     v (SQS: repo-summaries FIFO queue)
     |
@@ -74,14 +74,14 @@ Receives from the `repo-summaries` FIFO queue.
   "repo": "repo-name",
   "repo_project": "owner/repo-name",
   "repo_type": "application",
-  "workspace_id": "B1MgdLzM1j0YeyAqCWbyxg",
+  "workspace_id": "ws_example_id",
   "installation_id": "12345",
   "all_files": ["lambda/handler.py", "terraform/main.tf", "..."],
   "discover_code_units": true
 }
 ```
 
-**Legacy repos** (from generate-code-maps):
+**Precomputed code units** (legacy message shape, no current producer):
 ```json
 {
   "repo": "repo-name",
@@ -111,7 +111,7 @@ Sends to the `code-maps` standard queue (one message per code unit):
   "group_name": "ingest-docs",
   "file_paths": ["lambda/ingest-docs/handler.py", "lambda/ingest-docs/requirements.txt"],
   "storage_key": "summary#handler#ingest-docs",
-  "workspace_id": "B1MgdLzM1j0YeyAqCWbyxg"
+  "workspace_id": "ws_example_id"
 }
 ```
 
@@ -125,7 +125,7 @@ Used by workspace repos via `github-sync`. The Lambda:
 4. Sends discovered code units to the code-maps queue
 
 ### Legacy Mode (code_units provided)
-Used by SSM-configured repos via `generate-code-maps`. Code units are pre-computed by the producer and included in the message.
+The handler still accepts a message whose `code_units` are precomputed by the producer. No current producer sends this shape: the SSM-configured `generate-code-maps` Lambda that did was removed, and every repo now comes through a workspace sync in workspace mode.
 
 ## Storage
 
@@ -208,6 +208,5 @@ aws logs tail /aws/lambda/prd-outcome-ops-ai-assist-process-repo-summary --follo
 - **Terraform**: `terraform/lambda-knowledge-base.tf`
 - **SQS queues**: `terraform/sqs.tf` (repo-summaries FIFO queue, code-maps standard queue)
 - **Producer (workspace)**: `docs/lambda-github-sync.md`
-- **Producer (legacy)**: `docs/lambda-generate-code-maps.md`
 - **Consumer**: `docs/lambda-process-batch-summary.md`
-- **Backend abstraction**: `lambda/generate-code-maps/backends/`
+- **Backend abstraction**: `lambda/process-repo-summary/backends/`

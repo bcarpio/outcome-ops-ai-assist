@@ -282,9 +282,13 @@ config = {
 
 ## References
 
-- `lambda/generate-code-maps/backends/base.py` - Backend abstraction
-- `lambda/generate-code-maps/backends/lambda_backend.py` - Current Python implementation
-- `lambda/generate-code-maps/backends/java_backend.py` - Java implementation (this ADR)
+- `lambda/process-repo-summary/backends/base.py` - Backend abstraction
+- `lambda/process-repo-summary/backends/python_backend.py` - Python implementation
+- `lambda/process-repo-summary/backends/java_backend.py` - Java implementation (this ADR)
+
+The `generate-code-maps` Lambda this ADR was written against was later
+removed. Code-unit discovery now runs in `process-repo-summary`, with the
+same backend abstraction.
 
 Version History:
 
