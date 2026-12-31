@@ -171,7 +171,7 @@ README files count anywhere in the repo. Without the file, the defaults apply.
 **Phase 2: AI Code Similarity Detection (AI-Generated Code Only)**
 - Filters to commits with "Generated with Claude Code" marker
 - **Phase 2.1 (Quick Pattern Matching)**: Fast regex check for known GPL algorithm patterns (quicksort, B-tree, JWT validation, etc.)
-  - If no pattern match → skip expensive Claude analysis (80-90% cost savings)
+  - If no pattern match → skip the Claude analysis entirely
   - If pattern match → proceed to Phase 2.2
 - **Phase 2.2 (Claude Semantic Analysis)**: Deep similarity analysis
   - Asks Claude: "What problem does this code solve?"

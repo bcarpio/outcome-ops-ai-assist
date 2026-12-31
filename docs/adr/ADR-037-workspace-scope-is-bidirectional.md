@@ -239,6 +239,8 @@ def query_s3_vectors(
   per workspace), but at F500 scale (10^3 workspaces × 10^3 checks
   per day) this warrants a follow-up to add a GSI on `is_global`
   and cache the repo→workspace lookup (tracked in GitHub issue #28).
+  Partly done: the `GSI_is_global` index exists and chat and the MCP
+  server query it; the PR-check scope resolver still scans.
 - **Global membership grants broad read.** Members of an
   `is_global` workspace see every other workspace's content when
   querying from the global workspace. For most orgs

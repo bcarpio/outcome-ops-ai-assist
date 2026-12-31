@@ -61,9 +61,10 @@ than the LLM's recollection of it.
 
 - The grounding block adds prompt tokens (bounded). Negligible vs the
   source files already in the prompt.
-- Signatures (param names/types) are still LLM-read — the graph doesn't
-  carry them yet. That's the deferred signature-extraction work (see
-  `plan/`), which would let graph-first ground signatures too.
+- Signatures (param names/types) were LLM-read at the time of this
+  decision. Signature extraction has since shipped: a `Signature`
+  (parameters plus optional return type) rides on each callable's
+  `defines` fact (`lambda/process-batch-summary/extractor/base.py`).
 - Sub-batches (large-group overflow) get the full group's grounding even
   when summarizing a file subset; acceptable, and the merge recombines.
 
@@ -80,7 +81,7 @@ than the LLM's recollection of it.
 
 1. **Regen code-maps** (e.g. app.retrieveit.ai) to observe the combined
    ADR-027 + graph-first effect.
-2. **Signature extraction** (`plan/`) so graph-first also grounds signatures.
+2. **Signature extraction** so graph-first also grounds signatures (since shipped).
 3. **Read-from-source adjudicator** for exact literal values on demand.
 
 ## Related ADRs

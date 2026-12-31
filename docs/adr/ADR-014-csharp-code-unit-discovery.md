@@ -36,7 +36,7 @@ Treat the following as C# source files for discovery purposes:
 | `.ashx` | Generic HTTP handlers |
 | `.svc` | WCF service host markers |
 
-`.razor` (Blazor), `.fs` (F#), `.xaml` (WPF/UWP) are **out of scope** for v1 because they represent <20% of F500 .NET repository surface area.
+`.razor` (Blazor), `.fs` (F#), `.xaml` (WPF/UWP) are **out of scope** for v1; they get discovery rules when a customer needs them.
 
 ### Source Roots (Default)
 

@@ -1,6 +1,11 @@
 # ADR-036: Azure DevOps source-code integration
 
-## Status: Proposed
+## Status: Accepted
+
+Implemented, including AI PR Analyzer parity (see the addendum). Repo sync runs
+against a live Azure DevOps organization in the maintainer's sandbox. Azure
+Boards, listed below as out of scope, is a separate integration decided in
+[ADR-039](ADR-039-azure-devops-boards-integration.md).
 
 ## Context
 
@@ -196,7 +201,8 @@ These are NOT in v1 and changing that requires a new ADR:
   The platform is a code-knowledge layer, not a CI surface. PR-check
   is the boundary.
 - **ADO Wiki / Test Plans / Boards.** Separate plan if customers ask,
-  analogous to how Confluence/Jira are separate integrations.
+  analogous to how Confluence/Jira are separate integrations. (Boards has
+  since shipped under [ADR-039](ADR-039-azure-devops-boards-integration.md).)
 - **Multi-tenant Entra ID app.** See Decision 1.
 
 ## Consequences
@@ -236,6 +242,9 @@ The runbook walks through the customer-facing setup; verification is:
 Until the operator stands up the test ADO tenant, the implementation
 is "shipped, unit-tested, live-deferred" — the same posture as the
 GPT-5.5 path while it waited on AWS Marketplace entitlement.
+
+Update (2026-12-31): the sandbox now has a live Azure DevOps connection, and
+repo sync runs against a real ADO organization.
 
 ## Addendum: AI PR Analyzer parity closure (2026-07-01)
 

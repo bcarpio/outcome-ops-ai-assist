@@ -1,6 +1,10 @@
 # ADR-055: Symbol-Graph Cross-Module Reference Resolution
 
-## Status: Proposed
+## Status: Accepted
+
+Implemented. Resolvers are registered for Python, C#, Java, TypeScript and Go;
+ABAP has none and keeps raw reference targets. The cross-repo case deferred in §3
+is implemented by [ADR-056](ADR-056-cross-repo-symbol-resolution.md).
 
 ## Context
 
@@ -102,6 +106,8 @@ Resolve a reference to a definition in the same repo's file set. Cross-repo
 resolution (repoB importing repoA's symbol) needs a global cross-repo
 definitions index; deferred and named as a gap. (Cross-*service* runtime
 coupling has no static edge at all and is ADR-054 Plane 2.) Language-agnostic.
+Update: cross-repo resolution is now decided and built in
+[ADR-056](ADR-056-cross-repo-symbol-resolution.md).
 
 ### 4. Never guess; resolution only adds linkage
 
@@ -210,3 +216,9 @@ target: python:lambda.shared.pr_metadata::fetch_pr_metadata         # the defini
 Plane 1 can name and anchor (ADR-031). The same before/after shape applies in
 every language once its resolver lands; an unresolved reference (external library,
 dynamic dispatch, or ambiguous name) keeps its raw target — never guessed.
+
+## Version History
+
+- v1.0: initial decision, within-repo resolution
+- v1.1 (2026-12-31): status set to Accepted; resolvers shipped for Python, C#,
+  Java, TypeScript and Go; cross-repo resolution handed to ADR-056

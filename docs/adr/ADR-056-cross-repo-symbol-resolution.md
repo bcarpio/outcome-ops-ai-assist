@@ -2,11 +2,10 @@
 
 ## Status: Accepted
 
-Within a single workspace, both resolution mechanisms (§5 — v1 consumer-pull and
-v2 producer-push) are implemented and live-verified. The resolution scope spanning
-`is_global` and granted workspaces (§1.2, §1.3, §6) is the decided design and
-reuses the platform's existing cross-workspace authorization; its wiring into the
-resolution and producer-push paths is the remaining build.
+Implemented. Both resolution mechanisms (§5, v1 consumer-pull and v2
+producer-push) run within a workspace and across its authorized scope: the
+workspace itself, every `is_global` workspace, and the workspaces that granted it
+access (§1.2, §1.3, §6). Live-verified 2026-11-09.
 
 ## Context
 
@@ -331,3 +330,11 @@ After this ADR (consumer resolved against the scope-wide index):
   `consumer-app app/main.py` and `app/report.py`, and a BREAKING_CHANGES check on a
   `shared-lib` PR that edits `add` WARNs, naming `consumer-app` as a downstream
   consumer.
+
+## Version History
+
+- v1.0: within-workspace resolution, v1 consumer-pull and v2 producer-push
+- v1.1 (2026-11-09): resolution and producer-push fan-out span the authorized
+  cross-workspace scope (own, `is_global` and granting workspaces)
+- v1.2 (2026-12-31): status updated to reflect that the cross-workspace scope is
+  implemented
