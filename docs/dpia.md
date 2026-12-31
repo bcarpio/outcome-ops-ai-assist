@@ -120,11 +120,12 @@ The following data is sent to Anthropic Claude (via AWS Bedrock managed service)
 
 1. User's query or message (full text)
 2. Retrieved knowledge base context (up to 50,000 characters)
+   - Plus, in chat, source lines for symbols the question names, read live from the code host (GitHub, GitLab or Azure DevOps) and not redacted (ADR-030, ADR-051)
 3. Conversation history/memory summaries
 4. System prompt (generic, not user-specific; defined in `lambda/shared/prompts.py`)
 5. MCP tool schemas and results (when applicable)
 
-**No *additional* PII redaction is performed at inference time before sending to Bedrock.** The user prompt is sent as-is; the retrieved KB context is the content already redacted at INGEST via Amazon Comprehend (STRICT mode) before it entered the vector store (see ADR-051). No further redaction is applied to the prompt/response at model-call time.
+**No *additional* PII redaction is performed at inference time before sending to Bedrock.** The user prompt is sent as-is; the retrieved KB chunks are the content already redacted at INGEST via Amazon Comprehend (STRICT mode) before it entered the vector store (see ADR-051). Source lines attached for exact code values are not redacted, and neither is the source sent to the model by code-map generation, PR checks, code generation or the MCP `read_source` tool. No further redaction is applied to the prompt/response at model-call time.
 
 Per AWS Bedrock's data privacy policy: customer prompts and completions are not stored by AWS or used for model training. Data is processed in transit and discarded after response generation.
 
@@ -152,7 +153,7 @@ Per AWS Bedrock's data privacy policy: customer prompts and completions are not 
 | Audit table stores full prompts/responses | Proportionate for enterprise compliance requirements; 365-day TTL limits retention |
 | Chat messages stored indefinitely | **Gap:** No TTL configured on chat table; should align with organizational retention policy |
 | Workspaces/user data stored indefinitely | **Gap:** No TTL or cleanup for deactivated users; should implement user offboarding |
-| No additional inference-time redaction before Bedrock calls (KB context is already ingest-redacted via Comprehend, ADR-051) | Accepted risk; Bedrock does not store/train on data; content is enterprise technical data |
+| No additional inference-time redaction before Bedrock calls (KB chunks are already ingest-redacted via Comprehend, ADR-051; source lines and diffs are not) | Accepted risk; Bedrock does not store/train on data; content is enterprise technical data |
 | Employee PI in ingested content | Incidental; content is primarily code/documentation; organizations control what is ingested |
 | OAuth tokens in DynamoDB | Mitigated by KMS encryption; tokens are encrypted at application level before storage |
 
@@ -174,7 +175,7 @@ Per AWS Bedrock's data privacy policy: customer prompts and completions are not 
 | R8 | Chat data stored indefinitely without retention policy | Former employees whose conversations persist | Privacy |
 | R9 | CloudWatch logs may contain user emails and request details | Employees (limited exposure -- 7-day retention) | Privacy |
 | R10 | S3 Vectors bucket has no lifecycle rules; embeddings persist indefinitely | Organization (data minimization compliance) | Compliance |
-| R11 | Ingested content IS redacted at ingest (Amazon Comprehend, STRICT default, ADR-051); residual risk is the raw source mirror, deliberately left unredacted for read_source fidelity and protected by IAM + KMS | Employees whose PI is in source documents | Privacy |
+| R11 | Ingested content IS redacted at ingest (Amazon Comprehend, STRICT default, ADR-051); residual risk is source code read as written (chat source-line citations, read_source, code-map generation, PR checks, code generation) and the raw S3 source mirror, both deliberately unredacted for fidelity | Employees whose PI is in source documents | Privacy |
 | R12 | MCP server sessions stored in-memory; no persistent session audit trail | Organization (accountability gap) | Accountability |
 
 ---
@@ -193,7 +194,7 @@ Per AWS Bedrock's data privacy policy: customer prompts and completions are not 
 | R8 | Indefinite chat retention | Medium | Medium | Medium | No TTL on chat table; conversations accumulate without cleanup |
 | R9 | PI in CloudWatch logs | Low | Low | Low | 7-day retention; KMS encrypted |
 | R10 | No vector lifecycle rules | Low | Low | Low | Embeddings don't contain raw PI; metadata is limited |
-| R11 | Raw PII persists in the S3 source mirror at rest | Low | Medium | Low | Comprehend redacts the synthesis/vector path at ingest (STRICT default); the residual is the deliberately-unredacted read_source mirror, bounded by IAM + KMS (ADR-051) |
+| R11 | Raw PII in source code reaches the model or persists in the S3 source mirror | Low | Medium | Low | Comprehend redacts the vector index at ingest (STRICT default); the residual is source read as written for exact code (bounded by the code hosts' access controls) and the raw mirror (bounded by IAM + KMS) (ADR-051) |
 | R12 | No MCP session audit trail | Low | Low | Low | MCP interactions go through existing audit pipeline for Bedrock calls |
 
 ---
@@ -266,7 +267,7 @@ Per AWS Bedrock's data privacy policy: customer prompts and completions are not 
 |---|---|---|
 | AI hallucination (R4) | Medium | Inherent to LLMs; human-in-the-loop PR review is the primary mitigation; RAG reduces but does not eliminate hallucination |
 | Employee PI in ingested content (R6) | Low | PI is incidental (names/emails in git history); organizations control what is ingested; data is technical in nature |
-| Raw PII in the source mirror + no inference-time redaction (R11) | Low | Ingest redaction (Comprehend, STRICT) sanitizes the synthesis/vector path; the raw read_source mirror is IAM + KMS-protected; Bedrock does not store/train on data; content is primarily code + technical documentation (ADR-051) |
+| Raw PII in source code + no inference-time redaction (R11) | Low | Ingest redaction (Comprehend, STRICT) sanitizes the vector index; source read for exact code is not redacted and the raw mirror is IAM + KMS-protected; Bedrock does not store/train on data; content is primarily code + technical documentation (ADR-051) |
 
 ### 7.2 Risks Requiring Remediation
 
@@ -276,7 +277,7 @@ Per AWS Bedrock's data privacy policy: customer prompts and completions are not 
 | No user offboarding process (R8) | Medium | Implement process to purge user data (conversations, API keys, profile) when employees leave | High |
 | No S3 Vectors lifecycle (R10) | Low | Add lifecycle rules to S3 Vectors bucket for stale workspace data | Low |
 | OAuth token compromise blast radius (R2) | High (if exploited) | Implement token rotation schedule; monitor for anomalous API usage on connected services | Medium |
-| Raw PII in the read_source mirror (R11) | Low | Ingest PII scanning is IMPLEMENTED (Comprehend, STRICT default, ADR-051). Residual is the raw source mirror -- for highly sensitive content, add an S3 lifecycle/TTL on the mirror prefix or tighten bucket access | Low |
+| Raw PII in source code (R11) | Low | Ingest PII scanning is IMPLEMENTED (Comprehend, STRICT default, ADR-051). Residual is source read as written for exact code and the raw source mirror -- keep personal data out of source files, and for highly sensitive content add an S3 lifecycle/TTL on the mirror prefix or tighten bucket access | Low |
 
 ---
 
@@ -323,8 +324,8 @@ The following gaps were identified from code review where data is processed but 
 | No chat retention policy | DynamoDB chat table has no TTL; conversations persist indefinitely | `dynamodb-chat.tf` |
 | No user data cleanup | No automated process to remove user data when employees leave the organization | `lambda/workspace-management/handler.py` |
 | No S3 Vectors lifecycle | Vector embeddings bucket has no lifecycle rules for stale data | `s3-vectors.tf` |
-| Raw source mirror unredacted at rest | Ingested content IS scanned + redacted (Comprehend, STRICT) before embedding into the vector store; the residual is the raw source mirror kept unredacted for read_source fidelity (ADR-051), protected by IAM + KMS | `lambda/shared/pii.py`, `lambda/process-documents/handler.py` |
-| No inference-time redaction to Bedrock | User prompt sent as-is; the KB context is already ingest-redacted (ADR-051); no additional redaction at model-call time | `lambda/chat/handler.py` |
+| Source code unredacted (mirror at rest, and source read for exact code) | Ingested content IS scanned + redacted (Comprehend, STRICT) before embedding into the vector store; the residual is the raw source mirror (IAM + KMS) and source lines read live from the code host for citations, both kept unredacted for fidelity (ADR-051) | `lambda/shared/pii.py`, `lambda/process-documents/handler.py`, `lambda/shared/source_reader.py` |
+| No inference-time redaction to Bedrock | User prompt sent as-is; KB chunks are already ingest-redacted, source lines are not (ADR-051); no additional redaction at model-call time | `lambda/chat/handler.py` |
 | No AI pre-use notice | No explicit notice to users that they are interacting with an AI system | `ui/src/` (pending implementation) |
 | Workspaces table no TTL | User profiles, memberships, and workspace data persist indefinitely | `dynamodb-workspaces.tf` |
 | Code maps table no TTL | Ingestion state tracking data persists indefinitely | `dynamodb.tf` |

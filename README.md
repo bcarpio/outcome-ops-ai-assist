@@ -13,7 +13,8 @@
 calls this code across your repos, which services talk to each other, which repo already
 does this, and what breaks if you change it. It indexes your repositories alongside sources
 like Confluence, Jira and SharePoint, and cites where each answer came from. In chat, when
-the docs and the code disagree, it goes with the code and says the docs are out of date.
+it finds the docs and the code disagreeing on a specific value, it goes with the code and
+says the docs are out of date.
 The same knowledge powers pull request review against your ADRs, ticket-to-PR code
 generation, and an MCP server for your own coding agents. It runs entirely in your AWS
 account.
@@ -115,16 +116,16 @@ Vector search is good at "how do we usually do this?" It cannot reliably answer 
 **A symbol graph for exact answers.** While generating code-maps, OutcomeOps extracts every definition, call, import, and interface implementation into a symbol graph stored in DynamoDB. Structural questions are answered from the graph, not from text similarity:
 - `callers`, `importers`, `implementers`, and `definitions` of a symbol, each with file path and line
 - References resolve across repositories, so a consumer in another repo, or in a workspace that was granted access, is found too ([ADR-055](docs/adr/ADR-055-symbol-graph-cross-module-resolution.md), [ADR-056](docs/adr/ADR-056-cross-repo-symbol-resolution.md))
-- The pull-request breaking-changes check uses it to list every consumer of a changed symbol
+- The pull-request breaking-changes check uses it to list the consumers it can resolve in other repos
 - Chat, code generation, and PR review query the graph alongside vector search, and the same lookups are available as MCP tools (`find_callers`, `find_importers`, `find_implementers`, `find_definitions`)
 - When there are no callers, the answer is an empty list, not a guess
 
-**PII redaction at ingest.** Before a document is embedded, Amazon Comprehend `DetectPiiEntities` runs inside your AWS account and replaces names, Social Security numbers, phone numbers, account numbers, and other personal identifiers with `[REDACTED:TYPE]` placeholders. The vector store, and every chunk retrieved into a prompt, holds only the redacted text ([ADR-051](docs/adr/ADR-051-pii-redaction-at-ingest.md)).
+**PII redaction at ingest.** Before a document is embedded, Amazon Comprehend `DetectPiiEntities` runs inside your AWS account and replaces names, Social Security numbers, phone numbers, account numbers, and other personal identifiers with `[REDACTED:TYPE]` placeholders. In a `STRICT` workspace (the default), the vector store, and every chunk retrieved from it, holds only the redacted text ([ADR-051](docs/adr/ADR-051-pii-redaction-at-ingest.md)).
 - Technical identifiers developers need (URLs, IP addresses, MAC addresses, timestamps) are kept by default; the skip list is the `pii_redaction_skip_types` tfvar
 - Every workspace is `STRICT` by default. An admin can set one to `NONE` (for example HR or support content where redaction defeats the purpose), and that change is written to the audit log with the old and new mode
 - `pii_redaction_enabled` is the org-wide kill switch
 - With `audit_stream_export_enabled`, the audit log streams through Kinesis as OCSF v1.3.0 events to your SIEM
-- The raw source copy in your S3 bucket is deliberately left unredacted, so `read_source` and code generation work from the real code
+- Redaction covers what is stored in the vector index. Source code is read as written wherever exact code matters: code-map generation, PR checks, code generation, chat's source-line citations and `read_source`. The raw source copy in your S3 bucket is also left unredacted. So a name or ID hardcoded in a source file can reach the model; this is a deliberate tradeoff for working from the real code ([ADR-051](docs/adr/ADR-051-pii-redaction-at-ingest.md))
 
 ---
 
@@ -137,7 +138,8 @@ Vector search is good at "how do we usually do this?" It cannot reliably answer 
   ([ADR-054](docs/adr/ADR-054-breaking-change-detection-by-dependency-plane.md)), so
   questions about which services talk to each other are answered from the code maps by
   retrieval, not from graph edges.
-- ABAP code is graphed within a repo but not bound across repos.
+- ABAP definitions and references are in the graph, but ABAP has no resolver, so its
+  references are not bound to their definitions, within a repo or across repos.
 - Chat checks its answers against source lines; the MCP search tools do not yet
   ([#67](https://github.com/bcarpio/outcome-ops-ai-assist/issues/67)).
 
@@ -172,9 +174,9 @@ A first deployment takes roughly 30 to 45 minutes (most of it building the Lambd
 
 ## OutcomeOps vs Other AI Coding Tools
 
-**GitHub Copilot, Cursor, Claude Code:** good at working in the repository you have open.
-Cursor indexes that repository, but none of them keeps a map of what every repo in your
-organization does or how the repos depend on each other.
+**GitHub Copilot, Cursor, Claude Code:** they can search and index code, including across
+several repos if you set that up. They don't keep a written map of what every repo does,
+linked to a cross-repo symbol graph.
 
 **OutcomeOps:** keeps that map. It writes a code map for every repo, links code
 dependencies across repos in a symbol graph (Python, TypeScript, Java, C# and Go), and
