@@ -142,14 +142,21 @@ class TestQueryVectorSearch:
         assert results[0].source == "repo/handler.py"
 
         # Assert: invoked query-kb directly (not a removed vector-query) in raw mode,
-        # scoped to the resolved workspace(s) and to handler-group-summaries only.
+        # scoped to the resolved workspace(s) and to the entry-point and
+        # infrastructure summary types of every language.
         _, kwargs = mock_lambda.invoke.call_args
         assert kwargs["FunctionName"] == "query-kb"
         sent = json.loads(kwargs["Payload"])
         assert sent["raw"] is True
         assert sent["topK"] == 5
         assert sent["workspaceIds"] == ["ws-1"]
-        assert sent["docTypes"] == ["handler-group-summary"]
+        assert sent["docTypes"] == [
+            "handler-group-summary", "source-module-summary",
+            "csharp-project-summary", "api-routes-summary",
+            "infrastructure-summary", "kubernetes-summary",
+        ]
+        # No vector type in the result -> doc_type stays None.
+        assert results[0].doc_type is None
 
     @mock_aws()
     @patch('breaking_changes_handler.lambda_client')
@@ -512,8 +519,12 @@ class TestCheckBreakingChanges:
 
         # Assert
         assert result["checkType"] == "BREAKING_CHANGES"
+        # No workspace scope, so plane 1 did not run: the heuristic alone
+        # never claims safety (ADR-054).
         assert result["status"] == "PASS"
-        assert "No dependencies found" in result["message"]
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files)")
 
     @patch('breaking_changes_handler.query_vector_search')
     def test_check_breaking_changes_infra_only_skipped(self, mock_query):
@@ -551,9 +562,11 @@ class TestCheckBreakingChanges:
         )
 
         # Assert
+        # No workspace scope, so plane 1 did not run either: nothing was read,
+        # which is NOT_EVALUATED, never PASS (ADR-054).
         assert result["checkType"] == "BREAKING_CHANGES"
-        assert result["status"] == "PASS"
-        # Should still return PASS since no high confidence dependencies were found
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: analysis failed"
 
 
 def _blk(removed=(), after=None, head=None):
@@ -1221,6 +1234,7 @@ class TestPlane1ScopeWidening:
                 reader=reader,
             )
         assert result["status"] == "PASS"
+        assert result["message"] == "No dependencies found - safe to modify"
         assert "Changes appear safe to merge." in result["details"]
 
 
@@ -1559,3 +1573,313 @@ class TestPlane1ContractVerdict:
         assert result["status"] == "WARN"
         assert result["message"] == (
             "Consumer analysis incomplete - manual review required")
+
+
+class TestHeuristicDocTypesAreCodeMapLanes:
+    def test_every_heuristic_doc_type_is_a_retrieval_lane(self):
+        from shared.retrieval import CODE_MAP_TYPES
+        assert set(handler_module.HEURISTIC_DOC_TYPES) <= set(CODE_MAP_TYPES)
+
+    def test_kb_vector_result_carries_doc_type(self):
+        r = KbVectorResult(0.5, "t", "Code map - repo", doc_type="source-module-summary")
+        assert r.doc_type == "source-module-summary"
+
+
+class TestEntryPointNameAnyLanguage:
+    """extract_handler_name / detect_change_type classify by role, not by
+    the lambda/*/handler.py path (ADR-064)."""
+
+    @pytest.mark.parametrize("path,expected", [
+        ("lambda/hello/handler.py", "hello"),
+        ("cmd/orders/main.go", "orders"),
+        ("src/main/java/com/acme/OrderController.java", "OrderController"),
+        ("src/Orders.Api/Program.cs", "Orders.Api"),
+        ("lambda/workspace-management/main.py", "workspace-management"),
+        ("services/billing/index.ts", "billing"),
+        ("terraform/lambda.tf", "lambda"),
+        ("infra/network/vpc.tf", "vpc"),
+        ("charts/app/templates/deployment.yaml", "deployment"),
+        ("lambda/shared/pr_metadata.py", "pr_metadata"),
+        ("Makefile", "Makefile"),
+    ])
+    def test_extract_handler_name(self, path, expected):
+        assert extract_handler_name(path) == expected
+
+    def test_generic_stem_without_parent_keeps_stem(self):
+        assert extract_handler_name("main.py") == "main"
+
+    @pytest.mark.parametrize("path,expected", [
+        ("charts/app/templates/deployment.yaml", "infra"),
+        ("charts/app/Chart.yaml", "infra"),
+        ("k8s/service.yaml", "infra"),
+        ("cloudformation/stack.yaml", "infra"),
+        ("modules/vpc/main.tf", "infra"),
+        ("src/main/java/com/acme/OrderController.java", "logic"),
+        ("lambda/schema-registry/handler.py", "logic"),  # entry point beats the schema substring
+        ("src/main/java/com/acme/model/Order.java", "schema"),
+        ("app/models/order.rb", "schema"),
+        ("lambda/shared/util.py", "logic"),
+    ])
+    def test_detect_change_type(self, path, expected):
+        assert detect_change_type(path) == expected
+
+    def test_classifier_config_infra_dir(self):
+        """A non-Terraform infra tool owns its configured directory."""
+        cfg = handler_module_cfg(infra_dir="cdk", infra_tool="cloudformation")
+        assert detect_change_type("cdk/stack.json", cfg) == "infra"
+
+
+def handler_module_cfg(**kw):
+    from shared.source_files import ClassifierConfig
+    return ClassifierConfig(**kw)
+
+
+class TestFilterByDocType:
+    def test_typed_heuristic_types_kept_despite_code_map_label(self):
+        """query-kb labels handler-group / infrastructure summaries
+        "Code map - <repo>"; typed results are filtered by type, not label."""
+        results = [
+            KbVectorResult(0.9, "t", "Code map - repo", doc_type="handler-group-summary"),
+            KbVectorResult(0.9, "t", "source-module-summary - repo", doc_type="source-module-summary"),
+            KbVectorResult(0.9, "t", "Code map - repo", doc_type="code-map"),
+            KbVectorResult(0.9, "t", "repo-overview - repo", doc_type="repo-overview"),
+            KbVectorResult(1.0, "t", "Symbol graph (structural facts)", doc_type="symbol-graph"),
+        ]
+        kept = filter_handler_summaries(results)
+        assert [r.doc_type for r in kept] == [
+            "handler-group-summary", "source-module-summary", "symbol-graph"]
+
+    def test_empty_results(self):
+        assert filter_handler_summaries([]) == []
+
+
+class TestHeuristicPlaneAnyLanguage:
+    """Heuristic plane scope by role (ADR-064): entry points in every language
+    plus IaC in every tool; files neither plane reads are reported, and a
+    check that read none is NOT_EVALUATED, never PASS (ADR-054)."""
+
+    JAVA = "src/main/java/com/acme/OrderController.java"
+
+    def _run(self, files, **kw):
+        return check_breaking_changes(
+            "BREAKING_CHANGES", 7, "acme/orders", files, "query-kb-lambda", **kw)
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    @patch('breaking_changes_handler.lambda_client')
+    def test_java_controller_in_heuristic_scope_and_doc_types(self, mock_lambda, _scope):
+        mock_lambda.invoke.return_value = {
+            "Payload": Mock(read=Mock(return_value=json.dumps({
+                "statusCode": 200,
+                "body": json.dumps({"results": [{
+                    "score": 0.9,
+                    "text": "BillingService calls OrderController over HTTP",
+                    "source": "source-module-summary - billing",
+                    "type": "source-module-summary",
+                }]}),
+            }).encode()))
+        }
+        # reader=None with no change_blocks: plane 1 fails closed; patch it out
+        # so only the heuristic is exercised here.
+        with patch('breaking_changes_handler.symbol_graph_consumers',
+                   return_value=([], [])):
+            result = self._run([self.JAVA], anchors={self.JAVA: [4]},
+                               change_blocks={self.JAVA: []})
+        sent = json.loads(mock_lambda.invoke.call_args.kwargs["Payload"])
+        assert "source-module-summary" in sent["docTypes"]
+        assert "OrderController" in sent["query"]
+        assert result["status"] == "WARN"
+        assert "consumer(s) detected" in result["message"]
+        assert result["findings"][0]["path"] == self.JAVA
+        assert result["findings"][0]["line"] == 4
+
+    @patch('breaking_changes_handler.query_vector_search')
+    def test_helm_template_is_infra_and_skips_query(self, mock_query):
+        result = self._run(["charts/app/templates/deployment.yaml"])
+        mock_query.assert_not_called()
+        assert result["status"] == "PASS"
+        assert any("infra changes" in d for d in result["details"])
+
+    def test_ruby_model_only_is_not_evaluated(self):
+        result = self._run(["app/models/order.rb"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == (
+            "Not evaluated: no entry points changed; "
+            "no symbol-graph extractor for Ruby")
+        assert result["details"] == [
+            "- `app/models/order.rb`: not evaluated (no entry points changed; "
+            "no symbol-graph extractor for Ruby)"]
+        assert result["findings"] == []
+
+    def test_multiple_languages_named_in_summary(self):
+        result = self._run(["app/models/order.rb", "src/lib/util.js", "README.md"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"].endswith("no symbol-graph extractor for JavaScript, Ruby")
+        assert len(result["details"]) == 2
+
+    def test_docs_only_still_pass(self):
+        result = self._run(["README.md", "docs/guide.md", "package.json"])
+        assert result["status"] == "PASS"
+        assert "No schema, logic, or infrastructure changes" in result["message"]
+
+    @patch('breaking_changes_handler.query_vector_search', return_value=[])
+    def test_partial_coverage_clause_and_details(self, _mock_query):
+        result = self._run(["app/controllers/orders_controller.rb",
+                            "app/models/order.rb", "terraform/main.tf"])
+        assert result["status"] == "PASS"
+        assert result["message"].endswith("(2 of 3 changed files evaluated)")
+        assert ("- `app/models/order.rb`: not evaluated (no entry points changed; "
+                "no symbol-graph extractor for Ruby)") in result["details"]
+
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_without_plane1_is_not_evaluated(self, _mock_query, caplog):
+        result = self._run(["app/controllers/orders_controller.rb"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: analysis failed"
+        assert result["details"] == [
+            "- `app/controllers/orders_controller.rb`: not evaluated (analysis failed)"]
+        assert "KB down" in caplog.text
+
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_with_other_file_read_adds_clause(self, _mock_query):
+        result = self._run(["app/controllers/orders_controller.rb", "k8s/svc.yaml"])
+        assert result["status"] == "PASS"
+        assert result["message"].endswith("(1 of 2 changed files evaluated)")
+        assert ("- `app/controllers/orders_controller.rb`: not evaluated "
+                "(analysis failed)") in result["details"]
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_on_plane1_file_counts_as_read(self, _mock_query, _scope):
+        """With plane 1 running, handler.py is read by it, so a heuristic
+        failure alone does not make it unread."""
+        reader = TestSymbolGraphConsumers._FakeSGR(at_line=None)
+        result = self._run(
+            ["lambda/hello/handler.py"],
+            anchors={"lambda/hello/handler.py": [4]},
+            change_blocks={"lambda/hello/handler.py": [_blk(removed=(4,), head=4)]},
+            reader=reader)
+        assert result["status"] == "PASS"
+        assert "evaluated)" not in result["message"]
+
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_without_scope_on_plane1_file_is_unread(self, _mock_query):
+        result = self._run(["lambda/hello/handler.py"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["details"] == [
+            "- `lambda/hello/handler.py`: not evaluated (analysis failed)"]
+
+    def test_classifier_config_exclude_pattern(self):
+        """An excluded path is not evaluable, so it is neither read nor
+        reported."""
+        result = self._run(["app/models/order.rb"],
+                           classifier_config={"exclude_patterns": ["app/*"]})
+        assert result["status"] == "PASS"
+
+    def test_duplicate_paths_counted_once(self):
+        result = self._run(["app/models/order.rb", "app/models/order.rb"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert len(result["details"]) == 1
+
+    def test_plane1_test_marker_file_reason(self):
+        """A symbol-graph-language file plane 1 skips by its test markers but
+        the classifier calls source gets the plain reason."""
+        reason = handler_module._uncovered_reason(
+            SimpleNamespace(path="lib/foo_test.go", language="go"))
+        assert reason == "no entry points changed"
+        assert handler_module._not_evaluated_summary(
+            {"lib/foo_test.go": reason}) == "no entry points changed"
+
+
+class TestHeuristicNeverClaimsSafety:
+    """ADR-054: the low-confidence heuristic must never produce a "safe"
+    verdict on its own."""
+
+    @patch('breaking_changes_handler.query_vector_search')
+    def test_infra_only_pass_is_heuristic_wording(self, _mock_query):
+        result = check_breaking_changes(
+            "BREAKING_CHANGES", 1, "acme/infra", ["terraform/lambda.tf"], "query-kb-lambda")
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files)")
+        assert "Changes appear safe to merge." not in result["details"]
+        assert handler_module._HEURISTIC_ONLY_DETAIL in result["details"]
+        assert not any("safe to" in d for d in result["details"])
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    def test_plane1_ran_appends_heuristic_only_paths(self, _mock_scope):
+        reader = TestSymbolGraphConsumers._FakeSGR(at_line=None)
+        with patch('breaking_changes_handler.query_vector_search', return_value=[]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 123, "bcarpio/outcome-ops-ai-assist",
+                ["lambda/hello/handler.py", "terraform/lambda.tf", "k8s/svc.yaml"],
+                "query-kb-lambda",
+                anchors={"lambda/hello/handler.py": [4]},
+                change_blocks={"lambda/hello/handler.py": [_blk(removed=(4,), head=4)]},
+                reader=reader,
+            )
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No dependencies found - safe to modify "
+            "(heuristic only for: terraform/lambda.tf, k8s/svc.yaml)")
+
+    @patch('breaking_changes_handler.query_vector_search', return_value=[])
+    def test_heuristic_only_with_unread_keeps_count_clause(self, _mock_query):
+        result = check_breaking_changes(
+            "BREAKING_CHANGES", 1, "acme/app",
+            ["app/controllers/orders_controller.rb", "app/models/order.rb"],
+            "query-kb-lambda")
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files) (1 of 2 changed files evaluated)")
+
+
+class TestPlane1UnavailableIsUnread:
+    """Without a resolved workspace scope plane 1 cannot run: files only
+    plane 1 would read are unread ("symbol graph unavailable")."""
+
+    @pytest.mark.parametrize("scope", [None, []])
+    def test_shared_only_failed_scope_is_not_evaluated(self, scope):
+        files = ["lambda/shared/pr_metadata.py", "lambda/shared/util.py"]
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=scope):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 1, "acme/app", files, "query-kb-lambda")
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: symbol graph unavailable"
+        assert result["details"] == [
+            "- `lambda/shared/pr_metadata.py`: not evaluated (symbol graph unavailable)",
+            "- `lambda/shared/util.py`: not evaluated (symbol graph unavailable)",
+        ]
+
+    def test_scope_resolution_raises_is_not_evaluated(self):
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   side_effect=RuntimeError("ddb down")):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 1, "acme/app",
+                ["lambda/shared/util.py"], "query-kb-lambda")
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: symbol graph unavailable"
+
+    @patch('breaking_changes_handler.query_vector_search', return_value=[])
+    def test_mix_heuristic_read_some_failed_scope(self, _mock_query):
+        files = ["lambda/hello/handler.py", "lambda/shared/util.py", "terraform/main.tf"]
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=None):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 1, "acme/app", files, "query-kb-lambda")
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files) (2 of 3 changed files evaluated)")
+        assert result["details"][-1] == (
+            "- `lambda/shared/util.py`: not evaluated (symbol graph unavailable)")
+        assert not any("handler.py`: not evaluated" in d for d in result["details"])

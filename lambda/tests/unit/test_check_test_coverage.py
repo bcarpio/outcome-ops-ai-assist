@@ -4,7 +4,8 @@
 Unit tests for test_coverage check handler.
 
 Tests cover:
-- No configuration found (skips check)
+- No configuration found (per-file language defaults; NOT_EVALUATED when no entry point)
+- Per-language defaults: C#, polyglot, unknown test convention (ADR-064)
 - Python backend defaults
 - Java backend defaults
 - TypeScript backend defaults
@@ -19,6 +20,7 @@ Tests cover:
 - Usage tracking for KB queries (local/global standards)
 """
 
+import json
 import pytest
 from unittest.mock import patch, MagicMock
 import sys
@@ -180,11 +182,10 @@ class TestCheckTestCoverage:
     @patch('test_coverage_handler.fetch_outcomeops_yaml')
     @patch('test_coverage_handler.query_testing_standards')
     def test_no_config_skips_check(self, mock_kb, mock_yaml, mock_token):
-        """No .outcomeops.yaml returns WARN. Prior behavior was PASS
-        with a "skipped" body that then carried a warn glyph, which
-        contradicted the row's overall PASS glyph in
-        ``format_check_comment``. The check couldn't actually run --
-        WARN is the honest status; message must not embed its own emoji."""
+        """No .outcomeops.yaml and no changed entry point: language defaults
+        apply (ADR-064) but there is nothing to evaluate, so the check is
+        NOT_EVALUATED (never PASS over files it did not check). The message
+        must not embed its own emoji."""
         mock_token.return_value = "token"
         mock_yaml.return_value = None  # No config found
         mock_kb.return_value = ("", None, {})  # 3-tuple: (answer, adr_ref, usage)
@@ -196,9 +197,8 @@ class TestCheckTestCoverage:
             query_kb_lambda_name="test-query-kb"
         )
 
-        assert result["status"] == "WARN"
-        assert "skipped" in result["message"].lower()
-        assert "no testing configuration found" in result["message"].lower()
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no entry points changed"
         # Message must NOT start with a status glyph -- the row's
         # emoji is supplied by format_check_comment.
         assert not result["message"].lstrip().startswith(("✅", "⚠️", "❌"))
@@ -338,8 +338,8 @@ class TestCheckTestCoverage:
         result = check_test_coverage(
             "TEST_COVERAGE", 123, "owner/repo",
             [
-                "src/main/java/com/example/UserService.java",
-                "src/test/java/com/example/UserServiceTest.java"
+                "src/main/java/com/example/UserController.java",
+                "src/test/java/com/example/UserControllerTest.java"
             ],
             github_token_param="/test/token",
             query_kb_lambda_name="test-query-kb"
@@ -359,8 +359,8 @@ class TestCheckTestCoverage:
         result = check_test_coverage(
             "TEST_COVERAGE", 123, "owner/repo",
             [
-                "src/components/Button.tsx",
-                "src/components/Button.test.tsx"
+                "src/routes/users.ts",
+                "src/routes/users.test.ts"
             ],
             github_token_param="/test/token",
             query_kb_lambda_name="test-query-kb"
@@ -372,7 +372,7 @@ class TestCheckTestCoverage:
     @patch('test_coverage_handler.fetch_outcomeops_yaml')
     @patch('test_coverage_handler.fetch_repo_test_files')
     @patch('test_coverage_handler.query_testing_standards')
-    def test_no_source_files_passes(self, mock_kb, mock_repo_tests, mock_yaml, mock_token):
+    def test_no_source_files_not_evaluated(self, mock_kb, mock_repo_tests, mock_yaml, mock_token):
         """Test: No source files to check passes"""
         mock_token.return_value = "token"
         mock_yaml.return_value = {"code_generation": {"backend": "python"}}
@@ -386,9 +386,10 @@ class TestCheckTestCoverage:
             query_kb_lambda_name="test-query-kb"
         )
 
-        assert result["status"] == "PASS"
-        # When there are no source files matching patterns, it still passes
-        assert "All source files have test coverage" in result["message"]
+        # No entry point changed: nothing was evaluated, so never PASS.
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no entry points changed"
+        assert result["details"] == []
 
 
 class TestMessagesDoNotEmbedStatusGlyph:
@@ -1060,3 +1061,283 @@ def test_test_coverage_passes_provider_to_scope_resolver(provider, repository, a
     for call in standards.call_args_list:
         assert call.kwargs["workspace_ids"] == ["ws-a"]
     assert standards.call_count == 2
+
+
+# --- Per-file language defaults (ADR-064) ---------------------------------
+
+
+def _run_defaults(changed_files, repo_tree, kb=None, raw_config=None, **kwargs):
+    """Run the check on GitHub with no network: .outcomeops.yaml is
+    ``raw_config``, the repo test listing is ``repo_tree`` filtered by the
+    patterns the check asks for. Returns (result, kb_mock, tree_mock)."""
+    def _tree(repository, token, patterns):
+        return [f for f in repo_tree if matches_pattern(f, patterns)]
+
+    with patch.object(handler_module, "get_github_token", return_value="tok"), \
+         patch("shared.pr_metadata.fetch_pr_metadata", return_value=MagicMock(head_sha="abc")), \
+         patch.object(handler_module, "fetch_outcomeops_yaml", return_value=raw_config), \
+         patch("shared.pr_check_scope.resolve_pr_check_workspace_scope", return_value=None), \
+         patch.object(handler_module, "fetch_repo_test_files", side_effect=_tree) as tree_mock, \
+         patch.object(handler_module, "query_testing_standards",
+                      return_value=kb or ("", None, {})) as kb_mock:
+        result = check_test_coverage(
+            "TEST_COVERAGE", 7, "owner/repo", changed_files,
+            github_token_param="/t", query_kb_lambda_name="qkb", **kwargs,
+        )
+    return result, kb_mock, tree_mock
+
+
+def _global_languages(kb_mock):
+    return [
+        (c.kwargs.get("language"), c.kwargs.get("framework_hint"))
+        for c in kb_mock.call_args_list if c.kwargs.get("scope") == "global"
+    ]
+
+
+class TestLanguageDefaults:
+
+    def test_csharp_controller_covered_by_unit_test_project(self):
+        result, kb, tree = _run_defaults(
+            ["src/Ordering.API/Controllers/OrdersController.cs"],
+            ["tests/Ordering.UnitTests/OrdersControllerTests.cs", "src/Ordering.API/Program.cs"],
+        )
+        assert result["status"] == "PASS"
+        assert result["message"] == "All source files have test coverage"
+        patterns = tree.call_args.args[2]
+        assert "**/*Tests.cs" in patterns
+        assert _global_languages(kb) == [("csharp", None)]
+
+    def test_csharp_controller_missing_test_fails(self):
+        result, _, _ = _run_defaults(
+            ["src/Ordering.API/Controllers/OrdersController.cs"],
+            ["tests/Ordering.UnitTests/BasketControllerTests.cs"],
+        )
+        assert result["status"] == "FAIL"
+        assert "1 source file(s) missing required tests" in result["message"]
+        assert "OrdersController.cs" in result["details"][0]
+        assert "Add a C# test file that includes `OrdersController`" in result["details"][0]
+        assert "Config source: language defaults (C#)" in result["details"][0]
+
+    def test_csharp_program_matched_by_test_project_name(self):
+        result, _, _ = _run_defaults(
+            ["src/Ordering.API/Program.cs"],
+            ["tests/Ordering.API.Tests/StartupSmoke.cs"],
+        )
+        assert result["status"] == "PASS"
+
+    def test_polyglot_go_and_python_both_defaults_used(self):
+        result, kb, tree = _run_defaults(
+            ["cmd/api/main.go", "lambda/x/handler.py"],
+            ["cmd/api/main_test.go", "lambda/tests/unit/test_x.py"],
+        )
+        assert result["status"] == "PASS"
+        patterns = tree.call_args.args[2]
+        assert "**/*_test.go" in patterns
+        assert "**/test_*.py" in patterns
+        assert _global_languages(kb) == [("go", None), ("python", "aws-lambda")]
+
+    def test_polyglot_python_missing_go_covered(self):
+        result, _, _ = _run_defaults(
+            ["cmd/api/main.go", "lambda/x/handler.py"],
+            ["cmd/api/main_test.go"],
+        )
+        assert result["status"] == "FAIL"
+        assert len([d for d in result["details"] if "Missing test file" in d]) == 1
+        assert "lambda/x/handler.py" in result["details"][0]
+        assert "language defaults (Go, Python)" in result["details"][0]
+
+    def test_test_of_another_language_does_not_count(self):
+        """A Go test whose path contains the name does not cover a Python
+        entry point: each file uses its own language's conventions."""
+        result, _, _ = _run_defaults(
+            ["lambda/api/handler.py"],
+            ["cmd/api/main_test.go"],
+        )
+        assert result["status"] == "FAIL"
+
+    def test_unknown_convention_only_is_not_evaluated(self):
+        result, kb, tree = _run_defaults(["src/main.rs"], ["tests/integration.rs"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no test convention known for Rust"
+        assert result["details"] == [
+            "- `src/main.rs`: not evaluated (no test convention known for Rust)"
+        ]
+        assert result["findings"] == []
+        tree.assert_not_called()
+        assert _global_languages(kb) == [("rust", None)]
+
+    def test_unknown_convention_reported_beside_evaluated_file(self):
+        result, _, _ = _run_defaults(
+            ["src/main.rs", "lambda/x/handler.py"],
+            ["lambda/tests/unit/test_x.py"],
+        )
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "All source files have test coverage (1 of 2 changed files evaluated)"
+        )
+        assert result["details"] == [
+            "- `src/main.rs`: not evaluated (no test convention known for Rust)"
+        ]
+
+    def test_unknown_convention_does_not_hide_failure(self):
+        result, _, _ = _run_defaults(["src/main.rs", "lambda/x/handler.py"], [])
+        assert result["status"] == "FAIL"
+        assert result["message"].endswith("(1 of 2 changed files evaluated)")
+        assert result["details"][-1] == (
+            "- `src/main.rs`: not evaluated (no test convention known for Rust)"
+        )
+
+    def test_backend_setting_no_longer_gates_defaults(self):
+        """A python-backend repo still checks its C# entry points."""
+        result, _, _ = _run_defaults(
+            ["src/Api/OrdersController.cs"], [],
+            raw_config={"code_generation": {"backend": "python"}},
+        )
+        assert result["status"] == "FAIL"
+        assert "OrdersController.cs" in result["details"][0]
+
+    def test_classifier_config_exclusion_removes_entry_point(self):
+        result, _, _ = _run_defaults(
+            ["lambda/x/handler.py"], [],
+            classifier_config={"exclude_patterns": ["lambda/x/*"]},
+        )
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no entry points changed"
+
+    def test_yaml_exclusion_used_when_job_has_no_classifier_config(self):
+        result, _, _ = _run_defaults(
+            ["lambda/x/handler.py"], [],
+            raw_config={"code_generation": {"exclude_patterns": ["lambda/x/*"]}},
+        )
+        assert result["status"] == "NOT_EVALUATED"
+
+    def test_explicit_require_tests_still_wins_over_defaults(self):
+        """Explicit config owns scope: a Rust entry point outside its patterns
+        is not reported, and the controller it names is checked."""
+        result, _, _ = _run_defaults(
+            ["src/main.rs", "src/Api/OrdersController.cs"],
+            ["tests/Api.Tests/OrdersControllerTests.cs"],
+            raw_config={"testing": {
+                "require_tests": [{"pattern": "src/**/*Controller.cs", "test_pattern": "x"}],
+                "test_patterns": ["**/*Tests.cs"],
+            }},
+        )
+        assert result["status"] == "PASS"
+        assert "evaluated" not in result["message"]
+
+    def test_finding_message_does_not_overwrite_check_message(self):
+        result, _, _ = _run_defaults(
+            ["lambda/x/handler.py"], [], anchors={"lambda/x/handler.py": [3, 4]},
+        )
+        assert result["status"] == "FAIL"
+        assert result["message"].startswith("1 source file(s) missing required tests")
+        assert result["findings"][0]["line"] == 3
+        assert result["findings"][0]["message"] == (
+            "This file requires tests but none were found in the PR."
+        )
+
+    def test_multiple_global_answers_labelled_per_language(self):
+        result, _, _ = _run_defaults(
+            ["cmd/api/main.go", "src/Api/OrdersController.cs"], [],
+            kb=("Use xUnit.\nLine 2", "ADR-9", {}),
+        )
+        assert result["status"] == "FAIL"
+        assert "**Global Go testing standards (organization-wide ADRs):**" in result["details"]
+        assert "**Global C# testing standards (organization-wide ADRs):**" in result["details"]
+        assert "ADR-9 violation" in result["message"]
+
+    def test_source_module_languages_queried_when_no_entry_point(self):
+        """Explicit config with only module files: the KB is still asked per
+        language of the changed source files."""
+        _, kb, _ = _run_defaults(
+            ["src/lib/util.kt"], [],
+            raw_config={"testing": {
+                "source_patterns": ["src/**/*.kt"], "test_patterns": ["**/*Test.kt"],
+            }},
+        )
+        assert _global_languages(kb) == [("kotlin", None)]
+
+    def test_kb_failure_per_language_is_logged_not_raised(self, caplog):
+        with patch.object(handler_module, "get_github_token", return_value="tok"), \
+             patch("shared.pr_metadata.fetch_pr_metadata", return_value=MagicMock(head_sha="a")), \
+             patch.object(handler_module, "fetch_outcomeops_yaml", return_value=None), \
+             patch("shared.pr_check_scope.resolve_pr_check_workspace_scope", return_value=None), \
+             patch.object(handler_module, "fetch_repo_test_files", return_value=[]), \
+             patch.object(handler_module, "query_testing_standards",
+                          side_effect=RuntimeError("kb down")):
+            result = check_test_coverage(
+                "TEST_COVERAGE", 7, "owner/repo", ["lambda/x/handler.py"],
+                github_token_param="/t", query_kb_lambda_name="qkb",
+            )
+        assert result["status"] == "FAIL"
+        assert "Could not query global testing standards: kb down" in caplog.text
+
+
+class TestLanguageDefaultTables:
+
+    @pytest.mark.parametrize("path,language,expected", [
+        ("lambda/list-recent-docs/handler.py", "python", "list-recent-docs"),
+        ("src/app/main.py", "python", "main"),
+        ("lambda/foo/utils.py", "python", "utils"),
+        ("src/Ordering.API/Program.cs", "csharp", "Ordering.API"),
+        ("src/Api/OrdersController.cs", "csharp", "OrdersController"),
+        ("src/main/kotlin/OrderController.kt", "kotlin", "OrderController"),
+        ("src/routes/users.js", "javascript", "users"),
+        ("app/controllers/users_controller.rb", "ruby", "users_controller"),
+        ("src/Controller/UserController.php", "php", "UserController"),
+        ("app/controllers/HomeController.scala", "scala", "HomeController"),
+    ])
+    def test_name_extractor_per_language(self, path, language, expected):
+        assert extract_name(path, language) == expected
+
+    def test_fallback_uses_classifier_entry_point_name(self):
+        assert extract_name("lambda/fn/handler.py", "") == "fn"
+        assert extract_name("cmd/worker/main.go", "unknown") == "worker"
+
+    @pytest.mark.parametrize("language,test_path", [
+        ("csharp", "tests/Ordering.UnitTests/OrdersControllerTests.cs"),
+        ("csharp", "Ordering.Tests/Helpers.cs"),
+        ("kotlin", "src/test/kotlin/OrderControllerTest.kt"),
+        ("javascript", "src/__tests__/users.js"),
+        ("javascript", "src/routes/users.spec.mjs"),
+        ("java", "orders/src/test/java/com/x/OrderControllerIT.java"),
+        ("ruby", "spec/controllers/users_controller_spec.rb"),
+        ("php", "tests/UserControllerTest.php"),
+        ("scala", "test/HomeControllerSpec.scala"),
+    ])
+    def test_test_patterns_per_language(self, language, test_path):
+        assert matches_pattern(test_path, BACKEND_DEFAULTS[language]["test_patterns"])
+
+    def test_csharp_test_names_are_case_sensitive(self):
+        assert not matches_pattern("src/Api/Contest.cs", BACKEND_DEFAULTS["csharp"]["test_patterns"])
+
+
+class TestGlobalQueryText:
+
+    def _query(self, **kwargs):
+        response = {"Payload": MagicMock(read=MagicMock(return_value=json.dumps(
+            {"statusCode": 200, "body": json.dumps({"answer": "per ADR-12"})}
+        ).encode()))}
+        with patch.object(handler_module.lambda_client, "invoke", return_value=response) as inv:
+            answer, adr, _ = handler_module.query_testing_standards(
+                "qkb", "owner/repo", scope="global", **kwargs,
+            )
+        assert adr == "ADR-12"
+        return json.loads(inv.call_args.kwargs["Payload"])["query"]
+
+    def test_language_query(self):
+        assert self._query(language="csharp") == (
+            "What are our testing standards for C#? "
+            "Include test location, naming, framework and required cases."
+        )
+
+    def test_python_without_lambda_hint_uses_language_query(self):
+        assert self._query(language="python").startswith("What are our testing standards for Python?")
+
+    def test_python_lambda_keeps_lambda_query(self):
+        assert self._query(language="python", framework_hint="aws-lambda") == (
+            handler_module._LAMBDA_GLOBAL_QUERY
+        )
+
+    def test_no_language_keeps_lambda_query(self):
+        assert self._query() == handler_module._LAMBDA_GLOBAL_QUERY

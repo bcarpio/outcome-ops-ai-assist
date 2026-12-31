@@ -259,8 +259,10 @@ def summarize_pr_with_claude(
     Use Claude to summarize the PR changes at a high level.
 
     Args:
-        repository: GitHub repository (owner/repo)
-        handler_files: List of handler file paths
+        repository: Repository slug (owner/repo, or a deeper GitLab /
+            Azure DevOps slug)
+        handler_files: Changed entry-point file paths (handlers,
+            controllers, endpoints, ``main`` programs) in any language
         file_diffs: Dict mapping file paths to their diffs
         usage_tracker: UsageTracker to record API usage
 
@@ -275,10 +277,10 @@ def summarize_pr_with_claude(
 
     combined_diff = "\n\n---\n\n".join(diffs)
 
-    prompt = f"""You are analyzing a GitHub pull request to understand its BUSINESS PURPOSE.
+    prompt = f"""You are analyzing a pull request to understand its BUSINESS PURPOSE.
 
 REPOSITORY: {repository}
-FILES CHANGED: {", ".join(handler_files)}
+ENTRY POINTS CHANGED (handler, controller, endpoint): {", ".join(handler_files)}
 
 DIFFS:
 ```diff
@@ -291,7 +293,7 @@ Describe the BUSINESS FUNCTION of this code in domain-specific terms.
 RULES:
 - Focus ONLY on WHAT business problem this solves, not HOW it's implemented
 - Use domain-specific language (e.g., "lists knowledge base documents" not "scans DynamoDB")
-- DO NOT mention technologies (DynamoDB, S3, Lambda, API Gateway, etc.)
+- DO NOT mention technologies, languages or frameworks (DynamoDB, S3, Lambda, API Gateway, Spring, ASP.NET, Express, etc.)
 - DO NOT mention implementation patterns (pagination, sorting, filtering, etc.)
 - Describe it as you would explain to a product manager, not an engineer
 
@@ -361,19 +363,19 @@ TASK:
 Generate 3-5 search queries that would find OTHER code doing the SAME business function.
 
 RULES:
-- Focus on WHAT the code does, not HOW (no tech: DynamoDB, Lambda, S3, API Gateway)
+- Focus on WHAT the code does, not HOW (no tech, language or framework names: DynamoDB, Lambda, S3, API Gateway, Spring, ASP.NET, Express)
 - Include the domain/context (e.g., "knowledge base", "user management", "game characters")
 - Vary the wording to catch different descriptions of the same function
 - Think: "What would someone else call code that does this?"
 
 EXAMPLES:
-For a "list recent documents" handler:
+For a "list recent documents" entry point (handler, controller, endpoint):
 - "list documents handler"
 - "document listing service"
 - "retrieve recent documents"
 - "knowledge base document query"
 
-For a "process GitHub webhooks" handler:
+For a "process GitHub webhooks" entry point:
 - "github webhook processor"
 - "pull request event handler"
 - "git event processing"
@@ -466,12 +468,13 @@ Find existing code that performs the SAME BUSINESS FUNCTION (not just similar te
 CRITICAL - WHAT IS DUPLICATION:
 - Code that solves the SAME BUSINESS PROBLEM in a different repo
 - Example: Two different repos both have "list documents" functionality
-- Example: Two repos both have "process webhook events" handlers
+- Example: Two repos both have "process webhook events" entry points (handlers, controllers, endpoints)
+- The same business function implemented in a DIFFERENT language or framework IS duplication
 
 CRITICAL - WHAT IS NOT DUPLICATION:
-- Using the same database (DynamoDB) is NOT duplication
+- Using the same database or datastore is NOT duplication
 - Using the same patterns (pagination, sorting) is NOT duplication
-- Using the same AWS services is NOT duplication
+- Using the same cloud services, language or framework is NOT duplication
 - Similar technical implementation is NOT duplication unless solving the SAME business problem
 - Test files are NEVER duplicates of production code
 
@@ -487,7 +490,7 @@ RESPONSE FORMAT (JSON only, no markdown):
   "findings": [
     {{
       "changed_file": "<one of the FILES BEING CHANGED, copied verbatim>",
-      "existing_ref": "repo-name/path/to/file.py",
+      "existing_ref": "repo-name/path/to/file",
       "message": "same [business function] - candidate for shared library"
     }}
   ]
@@ -588,6 +591,48 @@ def _is_self_reference(existing_ref: str, repository: str, changed_files: List[s
     return False
 
 
+_DIFF_UNAVAILABLE = "(Diff unavailable)"
+
+
+def _unread_detail_lines(unread: List[tuple]) -> List[str]:
+    """One details line per triggered file that was not read (ADR-064)."""
+    return [f"- `{path}`: not evaluated ({reason})" for path, reason in unread]
+
+
+def _reason_summary(unread: List[tuple]) -> str:
+    """Distinct unread reasons in first-seen order, for the NOT_EVALUATED
+    message."""
+    seen: List[str] = []
+    for _, reason in unread:
+        if reason not in seen:
+            seen.append(reason)
+    return "; ".join(seen)
+
+
+def _not_evaluated(
+    check_type: str, reason: str, unread: List[tuple], usage_tracker: UsageTracker,
+) -> Dict[str, Any]:
+    """Result for a check that was triggered but read none of its files."""
+    return {
+        "checkType": check_type,
+        "status": "NOT_EVALUATED",
+        "message": f"Not evaluated: {reason}",
+        "details": _unread_detail_lines(unread),
+        "usage": usage_tracker,
+    }
+
+
+def _with_unread(
+    result: Dict[str, Any], n_read: int, n_total: int, unread: List[tuple],
+) -> Dict[str, Any]:
+    """Append the code-computed coverage clause and per-file unread lines
+    when any triggered entry point was not read (ADR-032, ADR-064)."""
+    if unread:
+        result["message"] = f"{result['message']} ({n_read} of {n_total} changed files evaluated)"
+        result["details"] = list(result.get("details", [])) + [""] + _unread_detail_lines(unread)
+    return result
+
+
 def check_architectural_duplication(
     check_type: str,
     pr_number: int,
@@ -602,6 +647,7 @@ def check_architectural_duplication(
     ado_org: str | None = None,
     ado_project: str | None = None,
     ado_repo: str | None = None,
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Architectural Duplication check handler.
@@ -615,8 +661,12 @@ def check_architectural_duplication(
     3. Analyze KB results to identify meaningful relationships (using Claude)
     4. Present findings as opportunities for consideration
 
-    Provider-aware kwargs exist for Azure DevOps parity; real ADO
-    execution ships in a subsequent chunk.
+    Evaluates changed entry points (handlers, controllers, endpoints,
+    ``main`` programs) in every language, classified by path through
+    ``shared.source_files`` (ADR-064), and searches every code-map doc
+    type (``shared.retrieval.CODE_MAP_TYPES``). Returns NOT_EVALUATED when
+    no entry point was read; otherwise the message states how many of the
+    changed entry points were evaluated when any were skipped.
     """
     logger.info(
         f"Running architectural duplication check for PR #{pr_number} "
@@ -626,22 +676,29 @@ def check_architectural_duplication(
     # Create usage tracker
     usage_tracker = UsageTracker()
 
-    # Filter to handler files only
-    handler_files = [
-        f for f in changed_files
-        if f.startswith("lambda/") and f.endswith("/handler.py")
-        and "/tests/" not in f
+    # Lazy import: check_handlers can load before sys.path is fixed.
+    from shared.source_files import (
+        ClassifierConfig, classify_files, is_entry_point, max_files_per_check,
+    )
+
+    cfg = ClassifierConfig.from_dict(classifier_config)
+    entry_points = [
+        cf.path for cf in classify_files(changed_files, cfg) if is_entry_point(cf)
     ]
 
-    # If no handler files, pass immediately
-    if not handler_files:
-        return {
-            "checkType": check_type,
-            "status": "PASS",
-            "message": "No handler files changed",
-            "details": [],
-            "usage": usage_tracker
-        }
+    if not entry_points:
+        return _not_evaluated(check_type, "no entry points changed", [], usage_tracker)
+
+    cap = max_files_per_check()
+    n_total = len(entry_points)
+    handler_files = entry_points[:cap]
+    unread: List[tuple] = [
+        (path, f"over the per-check file limit of {cap}") for path in entry_points[cap:]
+    ]
+    logger.info(
+        f"[architectural_duplication] {n_total} entry point(s) changed; "
+        f"evaluating up to {cap}"
+    )
 
     try:
         # Provider-specific auth + PR context prep. On ADO we fetch PR
@@ -708,7 +765,17 @@ def check_architectural_duplication(
                 )
             except Exception as e:
                 logger.warning(f"Could not fetch diff for {file}: {e}")
-                file_diffs[file] = "(Diff unavailable)"
+                file_diffs[file] = _DIFF_UNAVAILABLE
+
+        # A file whose diff could not be fetched was not read.
+        unavailable = [f for f in handler_files if file_diffs.get(f) == _DIFF_UNAVAILABLE]
+        if unavailable:
+            unread = [(f, "diff unavailable") for f in unavailable] + unread
+            handler_files = [f for f in handler_files if f not in unavailable]
+            file_diffs = {f: d for f, d in file_diffs.items() if f not in unavailable}
+        if not handler_files:
+            return _not_evaluated(check_type, _reason_summary(unread), unread, usage_tracker)
+        n_read = len(handler_files)
 
         # Attribute PR-analyzer Bedrock spend to the PR repo's OWNING workspace
         # (the first repo-row owner for this provider), NOT the retrieval scope
@@ -749,6 +816,8 @@ def check_architectural_duplication(
                 f"to workspace-blind retrieval."
             )
 
+        from shared.retrieval import CODE_MAP_TYPES
+
         # Step 3: Query KB with multiple keywords to improve coverage
         # Different phrasings of the same function may match different code maps
         # Filter to code-map types only - we want actual code, not docs/ADRs
@@ -760,7 +829,7 @@ def check_architectural_duplication(
                     query_kb_lambda_name,
                     query,
                     top_k=10,  # Fewer per query since we're doing multiple
-                    doc_types=["code-map", "handler-group-summary"],
+                    doc_types=list(CODE_MAP_TYPES),
                     workspace_ids=scope_workspace_ids,
                 )
 
@@ -820,13 +889,13 @@ def check_architectural_duplication(
                 "required. This is NOT a confirmation that the functionality "
                 "is unique."
             )
-            return {
+            return _with_unread({
                 "checkType": check_type,
                 "status": "WARN",
                 "message": "Similarity analysis incomplete - manual review required",
                 "details": details,
                 "usage": usage_tracker,
-            }
+            }, n_read, n_total, unread)
 
         if analysis["hasSimilar"] and analysis["findings"]:
             details.append("**Similar implementations found across repositories:**")
@@ -875,25 +944,25 @@ def check_architectural_duplication(
                     ).model_dump()
                 )
 
-            return {
+            return _with_unread({
                 "checkType": check_type,
                 "status": "WARN",
                 "message": "Similar implementations found across repos",
                 "details": details,
                 "findings": inline_findings,
                 "usage": usage_tracker
-            }
+            }, n_read, n_total, unread)
         else:
             details.append("This functionality is unique across the platform.")
             details.append("No related implementations were identified in other repositories.")
 
-            return {
+            return _with_unread({
                 "checkType": check_type,
                 "status": "PASS",
                 "message": "No related functionality identified",
                 "details": details,
                 "usage": usage_tracker
-            }
+            }, n_read, n_total, unread)
 
     except Exception as e:
         logger.error(f"Error in architectural duplication check: {e}", exc_info=True)

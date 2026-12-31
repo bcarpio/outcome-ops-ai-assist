@@ -6,15 +6,18 @@ Test Coverage check handler.
 Language-agnostic test coverage validation that:
 1. Fetches .outcomeops.yaml from the repository for explicit configuration
 2. Queries the customer's knowledge base for their testing ADRs/standards
-3. Falls back to backend-specific defaults based on code_generation.backend
+3. Falls back to per-file language defaults (shared.source_files, ADR-064)
 4. Validates that new source files have corresponding test files
 5. Checks against ALL test files in the repo (not just changed files)
 
 Priority order for configuration:
 1. Explicit patterns in .outcomeops.yaml testing.require_tests / testing.exclude_from_tests
 2. Legacy .outcomeops.yaml testing.source_patterns / testing.test_patterns (backwards compat)
-3. Backend-specific defaults based on .outcomeops.yaml code_generation.backend
-4. Skip check if no configuration found (PASS with warning)
+3. Per-file language defaults: each changed entry point (classified per file,
+   so a polyglot PR uses every language's conventions) must have a test found
+   with its own language's conventions. Entry points in a language with no
+   known convention are reported as not evaluated; when none can be
+   evaluated the check returns NOT_EVALUATED.
 """
 
 import fnmatch
@@ -76,26 +79,91 @@ class TestingConfig:
     source_patterns: List[str] = field(default_factory=list)
     exclude_patterns: List[str] = field(default_factory=list)
 
-# Backend-specific default patterns
-# Each backend defines: source_patterns, test_patterns, name_extractor
+def _file_stem(path: str) -> str:
+    """Basename without its last extension."""
+    return path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+
+
+def _python_name(path: str) -> str:
+    """``lambda/<fn>/handler.py`` -> ``<fn>``; otherwise the file stem."""
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[-1] == "handler.py" and parts[-3] == "lambda":
+        return parts[-2]
+    return _file_stem(path)
+
+
+def _classified_entry_point_name(path: str) -> str:
+    """Unit name per the shared classifier (``Program.cs`` -> its project
+    directory, ``cmd/<x>/main.go`` -> ``<x>``, otherwise the file stem).
+    Lazy import: check_handlers load before handler.py fixes sys.path."""
+    from shared.source_files import classify_file, entry_point_name
+    return entry_point_name(classify_file(path))
+
+
+# Per-language default test conventions, keyed by the shared classifier's
+# language (shared.source_files, ADR-064). Used when .outcomeops.yaml has no
+# explicit testing config: every changed ENTRY POINT in a language listed here
+# must have a test file matching that language's ``test_patterns`` whose path
+# contains the entry point's name. An entry point in a language with no entry
+# here is reported as not evaluated (NO_TEST_CONVENTION_REASON). Each language
+# defines: source_patterns (used only by the legacy-config fallback),
+# test_patterns, exclude_patterns, name_extractor.
 BACKEND_DEFAULTS = {
     "python": {
         "source_patterns": ["lambda/*/handler.py", "src/**/*.py"],
         "test_patterns": ["**/test_*.py", "**/*_test.py", "**/tests/**/*.py"],
         "exclude_patterns": ["**/tests/**", "**/__pycache__/**", "**/venv/**"],
-        "name_extractor": lambda path: path.split("/")[1] if path.startswith("lambda/") and len(path.split("/")) >= 2 else path.rsplit("/", 1)[-1].replace(".py", ""),
+        "name_extractor": _python_name,
     },
     "java": {
         "source_patterns": ["src/main/java/**/*.java"],
-        "test_patterns": ["src/test/java/**/*Test.java", "src/test/java/**/*Tests.java"],
+        "test_patterns": [
+            "src/test/java/**/*Test.java", "src/test/java/**/*Tests.java",
+            "**/*Test.java", "**/*Tests.java", "**/*IT.java",
+        ],
         "exclude_patterns": ["**/test/**", "**/tests/**"],
-        "name_extractor": lambda path: path.rsplit("/", 1)[-1].replace(".java", ""),
+        "name_extractor": _file_stem,
+    },
+    "kotlin": {
+        "source_patterns": ["src/main/kotlin/**/*.kt"],
+        "test_patterns": ["**/*Test.kt", "**/*Tests.kt", "**/*IT.kt"],
+        "exclude_patterns": ["**/test/**", "**/tests/**"],
+        "name_extractor": _file_stem,
+    },
+    "scala": {
+        "source_patterns": ["src/main/scala/**/*.scala"],
+        "test_patterns": ["**/*Spec.scala", "**/*Test.scala", "**/*Suite.scala"],
+        "exclude_patterns": ["**/test/**", "**/tests/**"],
+        "name_extractor": _file_stem,
+    },
+    "csharp": {
+        "source_patterns": ["src/**/*.cs"],
+        "test_patterns": [
+            "**/*Tests.cs", "**/*Test.cs",
+            "**/*.Tests/**/*.cs", "**/*.UnitTests/**/*.cs",
+            "**/*.IntegrationTests/**/*.cs", "**/*.FunctionalTests/**/*.cs",
+        ],
+        "exclude_patterns": ["**/bin/**", "**/obj/**", "**/*.Tests/**"],
+        "name_extractor": _classified_entry_point_name,
     },
     "typescript": {
         "source_patterns": ["src/**/*.ts", "src/**/*.tsx"],
-        "test_patterns": ["**/*.test.ts", "**/*.spec.ts", "**/*.test.tsx", "**/*.spec.tsx", "**/tests/**/*.ts"],
+        "test_patterns": [
+            "**/*.test.ts", "**/*.spec.ts", "**/*.test.tsx", "**/*.spec.tsx",
+            "**/tests/**/*.ts", "**/__tests__/**/*.ts", "**/__tests__/**/*.tsx",
+        ],
         "exclude_patterns": ["**/*.test.ts", "**/*.spec.ts", "**/*.d.ts", "**/node_modules/**"],
         "name_extractor": lambda path: path.rsplit("/", 1)[-1].replace(".tsx", "").replace(".ts", ""),
+    },
+    "javascript": {
+        "source_patterns": ["src/**/*.js", "src/**/*.jsx"],
+        "test_patterns": [
+            "**/*.test.js", "**/*.spec.js", "**/*.test.jsx", "**/*.spec.jsx",
+            "**/*.test.mjs", "**/*.spec.mjs", "**/*.test.cjs", "**/*.spec.cjs",
+            "**/tests/**/*.js", "**/__tests__/**/*.js", "**/__tests__/**/*.jsx",
+        ],
+        "exclude_patterns": ["**/*.test.js", "**/*.spec.js", "**/node_modules/**"],
+        "name_extractor": _file_stem,
     },
     "go": {
         "source_patterns": ["**/*.go"],
@@ -103,7 +171,34 @@ BACKEND_DEFAULTS = {
         "exclude_patterns": ["**/*_test.go", "**/vendor/**"],
         "name_extractor": lambda path: path.rsplit("/", 1)[-1].replace(".go", ""),
     },
+    "ruby": {
+        "source_patterns": ["app/**/*.rb", "lib/**/*.rb"],
+        "test_patterns": ["**/*_spec.rb", "**/*_test.rb", "**/test_*.rb"],
+        "exclude_patterns": ["**/spec/**", "**/test/**"],
+        "name_extractor": _file_stem,
+    },
+    "php": {
+        "source_patterns": ["src/**/*.php", "app/**/*.php"],
+        "test_patterns": ["**/*Test.php"],
+        "exclude_patterns": ["**/tests/**", "**/vendor/**"],
+        "name_extractor": _file_stem,
+    },
 }
+
+# Reason vocabulary for entry points this check could not evaluate (ADR-064).
+# "no test convention known for {Language}": the file's language has no entry
+# in BACKEND_DEFAULTS (for example Rust, whose unit tests usually live inside
+# the source file), so its test cannot be located by path.
+NO_TEST_CONVENTION_REASON = "no test convention known for {language}"
+NO_ENTRY_POINTS_REASON = "no entry points changed"
+
+# Global KB query for Python Lambda handlers; kept verbatim so retrieval for
+# that case is unchanged.
+_LAMBDA_GLOBAL_QUERY = (
+    "What are the global Lambda handler testing standards? "
+    "Where should test files be located according to organization-wide ADRs? "
+    "What ADR defines our testing policy?"
+)
 
 
 def get_github_token(github_token_param: str) -> str:
@@ -294,6 +389,8 @@ def query_testing_standards(
     repository: str,
     scope: str = "local",
     workspace_ids: Optional[List[str]] = None,
+    language: Optional[str] = None,
+    framework_hint: Optional[str] = None,
 ) -> Tuple[str, Optional[str], Dict[str, Any]]:
     """
     Query knowledge base for testing standards.
@@ -306,6 +403,10 @@ def query_testing_standards(
         query_kb_lambda_name: Lambda function name for KB queries
         repository: Repository in format "owner/repo"
         scope: "local" for repo-specific or "global" for organization-wide
+        language: classifier language the global query is for (ADR-064).
+            None, or Python with the ``aws-lambda`` hint, keeps the
+            Lambda handler query.
+        framework_hint: classifier framework hint for ``language``
 
     Returns:
         Tuple of (standards_text, adr_reference or None, usage_dict)
@@ -317,11 +418,13 @@ def query_testing_standards(
             f"Where should test files be located in {repository}? "
             "Look for repo-specific testing documentation or ADRs."
         )
+    elif language is None or (language == "python" and framework_hint == "aws-lambda"):
+        query = _LAMBDA_GLOBAL_QUERY
     else:
+        from shared.source_files import display_language
         query = (
-            "What are the global Lambda handler testing standards? "
-            "Where should test files be located according to organization-wide ADRs? "
-            "What ADR defines our testing policy?"
+            f"What are our testing standards for {display_language(language)}? "
+            "Include test location, naming, framework and required cases."
         )
 
     payload: Dict[str, Any] = {
@@ -414,8 +517,9 @@ def extract_name(path: str, backend: str) -> str:
     if backend in BACKEND_DEFAULTS:
         extractor = BACKEND_DEFAULTS[backend]["name_extractor"]
         return extractor(path)
-    # Fallback: use filename without extension
-    return path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    # No language extractor: the shared classifier's unit name (file stem
+    # unless the path is a known entry-point layout).
+    return _classified_entry_point_name(path)
 
 
 def check_test_coverage(
@@ -432,6 +536,7 @@ def check_test_coverage(
     ado_project: str | None = None,
     ado_repo: str | None = None,
     anchors: Optional[Dict[str, List[int]]] = None,
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Language-agnostic test coverage check.
@@ -439,8 +544,14 @@ def check_test_coverage(
     Priority for configuration:
     1. Explicit .outcomeops.yaml testing.require_tests / testing.exclude_from_tests (new format)
     2. Legacy .outcomeops.yaml testing.source_patterns / testing.test_patterns
-    3. Backend-specific defaults from .outcomeops.yaml code_generation.backend
-    4. PASS with warning if no configuration found
+    3. Per-file language defaults (ADR-064): every changed entry point, as
+       classified by ``shared.source_files``, needs a test found with its
+       language's conventions in ``BACKEND_DEFAULTS``. Entry points in a
+       language with no known convention are reported as not evaluated;
+       none evaluated -> ``NOT_EVALUATED``.
+
+    ``classifier_config`` is ``ClassifierConfig.to_dict()`` from the check
+    job; absent, it is derived from the fetched ``.outcomeops.yaml``.
 
     Key improvement: Checks against ALL test files in the repo, not just changed files.
 
@@ -580,12 +691,44 @@ def check_test_coverage(
     # Create usage tracker (TEST_COVERAGE uses Haiku via KB queries)
     usage_tracker = UsageTracker()
 
+    # Classify the changed files per file (path only, ADR-064). The job's
+    # classifier config wins; old jobs without one fall back to the
+    # .outcomeops.yaml fetched above (exclude_patterns, source_roots).
+    from shared.source_files import (
+        ClassifierConfig, KIND_SOURCE, classify_files, display_language, is_entry_point,
+    )
+    if classifier_config:
+        classifier_cfg = ClassifierConfig.from_dict(classifier_config)
+    else:
+        classifier_cfg = ClassifierConfig.from_repo_config(
+            raw_config if isinstance(raw_config, dict) else None
+        )
+    classified = classify_files(changed_files, classifier_cfg)
+    entry_points = [cf for cf in classified if is_entry_point(cf)]
+
+    # Languages to ask the KB about: those of the changed entry points, else
+    # of any changed source file. Python is asked with the Lambda handler
+    # query when any changed Python entry point is a Lambda handler.
+    query_languages: List[Tuple[str, Optional[str]]] = []
+    lang_pool = entry_points or [cf for cf in classified if cf.kind == KIND_SOURCE]
+    for cf in lang_pool:
+        if not cf.language or any(lang == cf.language for lang, _ in query_languages):
+            continue
+        hint = None
+        if cf.language == "python" and any(
+            o.language == "python" and o.framework_hint == "aws-lambda" for o in lang_pool
+        ):
+            hint = "aws-lambda"
+        query_languages.append((cf.language, hint))
+    global_queries: List[Tuple[Optional[str], Optional[str]]] = list(query_languages) or [(None, None)]
+
     # Query KB for BOTH local and global testing standards (ADR-007: Documentation-Driven Decisions)
     # Standard Hierarchy:
     # 1. Local standards (repo-specific) - Override global defaults
     # 2. Global standards (organization-wide ADRs) - Defaults
     local_standards, local_adr_reference = "", None
-    global_standards, global_adr_reference = "", None
+    global_answers: List[Tuple[Optional[str], str]] = []
+    global_adr_reference = None
 
     # Resolve per-check retrieval scope. TEST_COVERAGE is a
     # "standards" check: walks the repo's workspace(s) + all
@@ -621,39 +764,47 @@ def check_test_coverage(
     except Exception as e:
         logger.warning(f"Could not query local testing standards: {e}")
 
-    try:
-        # Query global organization-wide standards
-        global_standards, global_adr_reference, global_usage = query_testing_standards(
-            query_kb_lambda_name, repository, scope="global",
-            workspace_ids=scope_workspace_ids,
-        )
-        if global_usage:
-            # query-kb returns usage with snake_case keys: input_tokens, output_tokens, cost_usd
-            usage_tracker.add(BedrockUsage(
-                model_id=HAIKU_MODEL_ID,
-                input_tokens=global_usage.get("input_tokens", 0),
-                output_tokens=global_usage.get("output_tokens", 0)
-            ))
-        logger.info("Retrieved global testing standards from ADRs")
-    except Exception as e:
-        logger.warning(f"Could not query global testing standards: {e}")
+    # Query global organization-wide standards, once per language present.
+    for query_language, query_hint in global_queries:
+        try:
+            answer, adr_ref, global_usage = query_testing_standards(
+                query_kb_lambda_name, repository, scope="global",
+                workspace_ids=scope_workspace_ids,
+                language=query_language, framework_hint=query_hint,
+            )
+            if global_usage:
+                # query-kb returns usage with snake_case keys: input_tokens, output_tokens, cost_usd
+                usage_tracker.add(BedrockUsage(
+                    model_id=HAIKU_MODEL_ID,
+                    input_tokens=global_usage.get("input_tokens", 0),
+                    output_tokens=global_usage.get("output_tokens", 0)
+                ))
+            if answer:
+                global_answers.append((query_language, answer))
+            global_adr_reference = global_adr_reference or adr_ref
+            logger.info(
+                f"Retrieved global testing standards from ADRs "
+                f"({display_language(query_language) if query_language else 'all languages'})"
+            )
+        except Exception as e:
+            logger.warning(f"Could not query global testing standards: {e}")
 
     # Use local ADR reference if available, fall back to global
     adr_reference = local_adr_reference or global_adr_reference
-    # Combine standards for pattern matching (local takes precedence)
-    testing_standards = local_standards or global_standards
 
-    # Determine backend
-    if raw_config:
-        backend = raw_config.get("code_generation", {}).get("backend")
+    # Determine backend (explicit-config paths only; the defaults path keys
+    # off each file's own language).
+    if isinstance(raw_config, dict):
+        backend = (raw_config.get("code_generation") or {}).get("backend")
 
-    # Parse testing configuration
+    # Parse testing configuration. Precedence: new format > legacy fields >
+    # per-file language defaults.
     testing_config = None
     config_source = "none"
     use_new_format = False
 
-    if raw_config:
-        testing_section = raw_config.get("testing", {})
+    if isinstance(raw_config, dict):
+        testing_section = raw_config.get("testing") or {}
 
         # Check if using new format (require_tests / exclude_from_tests)
         if testing_section.get("require_tests") or testing_section.get("exclude_from_tests"):
@@ -668,51 +819,53 @@ def check_test_coverage(
             config_source = ".outcomeops.yaml (legacy source_patterns)"
             logger.info(f"Using legacy patterns from .outcomeops.yaml")
 
-        # Fall back to backend-specific defaults
-        elif backend and backend in BACKEND_DEFAULTS:
-            testing_config = TestingConfig(
-                source_patterns=BACKEND_DEFAULTS[backend]["source_patterns"],
-                test_patterns=BACKEND_DEFAULTS[backend]["test_patterns"],
-                exclude_patterns=BACKEND_DEFAULTS[backend].get("exclude_patterns", [])
-            )
-            config_source = f"backend defaults ({backend})"
-            logger.info(f"Using {backend} backend defaults")
+    # Per-file language defaults: which entry points can be evaluated.
+    default_targets: List[Any] = []
+    unread: List[Tuple[str, str]] = []
+    if testing_config is None:
+        for cf in entry_points:
+            if cf.language in BACKEND_DEFAULTS:
+                default_targets.append(cf)
+            else:
+                unread.append((
+                    cf.path,
+                    NO_TEST_CONVENTION_REASON.format(language=display_language(cf.language)),
+                ))
+        default_languages: List[str] = []
+        for cf in default_targets:
+            if cf.language not in default_languages:
+                default_languages.append(cf.language)
+        config_source = (
+            "language defaults ("
+            + ", ".join(display_language(lang) for lang in default_languages)
+            + ")"
+        )
+        logger.info(
+            f"[test-coverage] Using language defaults: {len(default_targets)} of "
+            f"{len(entry_points)} changed entry point(s) have a known test convention"
+        )
 
-    # No configuration found - return WARN. The check couldn't
-    # actually run, so treating this as PASS is misleading (and the
-    # emoji glyph on the comment then contradicted the "skipped"
-    # message body). The status glyph is supplied by
-    # ``format_check_comment``; the message must not start with its
-    # own emoji or the comment shows two glyphs stacked.
-    if not testing_config:
-        return {
-            "checkType": check_type,
-            "status": "WARN",
-            "message": "Test coverage check skipped - no testing configuration found",
-            "details": [
-                "No `.outcomeops.yaml` found or no testing configuration.",
-                "Add testing configuration to enable this check:",
-                "```yaml",
-                "testing:",
-                "  require_tests:",
-                "    - pattern: 'src/**/*Controller.java'",
-                "      test_pattern: 'src/test/**/{name}Tests.java'",
-                "  exclude_from_tests:",
-                "    - pattern: 'src/**/*Repository.java'",
-                "      reason: 'Tested via integration tests'",
-                "```",
-                "Or set `code_generation.backend` to use language defaults (python, java, typescript, go)."
-            ],
-            # The check could not run (no config), so there is nothing to
-            # anchor. See the final return for why findings is file-level-only.
-            "findings": [],
-            "usage": usage_tracker
-        }
+        if not default_targets:
+            reasons = list(dict.fromkeys(r for _, r in unread)) or [NO_ENTRY_POINTS_REASON]
+            return {
+                "checkType": check_type,
+                "status": "NOT_EVALUATED",
+                "message": f"Not evaluated: {'; '.join(reasons)}",
+                "details": [f"- `{path}`: not evaluated ({reason})" for path, reason in unread],
+                "findings": [],
+                "usage": usage_tracker,
+            }
 
-    # Determine which test patterns to use
-    test_patterns = testing_config.test_patterns
-    if not test_patterns and backend and backend in BACKEND_DEFAULTS:
-        test_patterns = BACKEND_DEFAULTS[backend]["test_patterns"]
+        test_patterns: List[str] = []
+        for lang in default_languages:
+            for pat in BACKEND_DEFAULTS[lang]["test_patterns"]:
+                if pat not in test_patterns:
+                    test_patterns.append(pat)
+    else:
+        # Determine which test patterns to use
+        test_patterns = testing_config.test_patterns
+        if not test_patterns and backend and backend in BACKEND_DEFAULTS:
+            test_patterns = BACKEND_DEFAULTS[backend]["test_patterns"]
 
     # Fetch ALL test files from the repository (not just changed files)
     all_test_files = []
@@ -742,7 +895,32 @@ def check_test_coverage(
     # file via the caller-supplied ``anchors`` map (shared.pr_findings).
     missing_test_files: List[Tuple[str, Optional[str]]] = []
 
-    if use_new_format:
+    if testing_config is None:
+        # Per-file language defaults: each entry point is matched only
+        # against test files of its own language's conventions.
+        if adr_reference:
+            adr_msg = f"{adr_reference} requires tests for new code"
+        else:
+            adr_msg = "Project testing standards require tests for new code"
+        for cf in default_targets:
+            lang_patterns = BACKEND_DEFAULTS[cf.language]["test_patterns"]
+            source_name = extract_name(cf.path, cf.language)
+            source_name_normalized = normalize_name(source_name)
+            has_test = any(
+                source_name_normalized in normalize_name(test_file)
+                for test_file in all_test_files
+                if matches_pattern(test_file, lang_patterns)
+            )
+            if not has_test:
+                missing_test_files.append((cf.path, None))
+                suggestions.append(
+                    f"**{cf.path}**: Missing test file\n"
+                    f"  - {adr_msg}\n"
+                    f"  - Add a {display_language(cf.language)} test file that includes "
+                    f"`{source_name}` in the name\n"
+                    f"  - Config source: {config_source}"
+                )
+    elif use_new_format:
         # New format: use require_tests and exclude_from_tests
         for source_file in changed_files:
             # Skip non-source files (tests, configs, etc.)
@@ -833,7 +1011,7 @@ def check_test_coverage(
         else:
             message = "All source files have test coverage"
         status = "PASS"
-        details = suggestions
+        details = suggestions.copy()
     else:
         status = "FAIL"
         violation_ref = f"({adr_reference} violation)" if adr_reference else "(testing standards violation)"
@@ -850,20 +1028,33 @@ def check_test_coverage(
             local_lines = local_standards.split("\n")[:5]
             details.append("\n".join(local_lines))
 
-        if global_standards:
+        for answer_language, answer in global_answers:
             details.append("")
-            details.append("**Global testing standards (organization-wide ADRs):**")
+            if len(global_answers) > 1 and answer_language:
+                details.append(
+                    f"**Global {display_language(answer_language)} testing standards "
+                    "(organization-wide ADRs):**"
+                )
+            else:
+                details.append("**Global testing standards (organization-wide ADRs):**")
             # First 5 lines of global standards
-            global_lines = global_standards.split("\n")[:5]
+            global_lines = answer.split("\n")[:5]
             details.append("\n".join(global_lines))
 
         # Add compliance note if both standards exist
-        if local_standards and global_standards:
+        if local_standards and global_answers:
             details.append("")
             details.append(
                 "**Note:** This repo may use local standards that differ from global ADRs. "
                 "Check compliance against both standards."
             )
+
+    # Entry points the defaults could not evaluate: counted in code, never
+    # by the model (ADR-032), and listed so the result never reads as clean
+    # over files it did not check (ADR-064).
+    if unread:
+        message += f" ({len(default_targets)} of {len(entry_points)} changed files evaluated)"
+        details.extend(f"- `{path}`: not evaluated ({reason})" for path, reason in unread)
 
     # Line-anchored findings for inline PR comments (shared.pr_findings /
     # ADR-031). check_test_coverage is a FILE-LEVEL check: per changed file it
@@ -893,19 +1084,19 @@ def check_test_coverage(
             # No safe line anchor -- leave this file in the summary only.
             continue
         if pattern:
-            message = (
+            finding_message = (
                 f"This file requires tests (pattern `{pattern}`) but none "
                 "were found in the PR."
             )
         else:
-            message = "This file requires tests but none were found in the PR."
+            finding_message = "This file requires tests but none were found in the PR."
         findings.append(
             Finding(
                 path=source_file,
                 line=anchor_line,
                 side="RIGHT",
                 severity=finding_severity,
-                message=message,
+                message=finding_message,
                 enclosing_symbol=None,
             ).model_dump()
         )

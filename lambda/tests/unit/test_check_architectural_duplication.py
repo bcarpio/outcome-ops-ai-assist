@@ -467,10 +467,11 @@ class TestCheckArchitecturalDuplication:
             "/dev/github/token"
         )
 
-        # Assert
+        # Assert: triggered but nothing to read is NOT_EVALUATED, never PASS
         assert result["checkType"] == "ARCHITECTURAL_DUPLICATION"
-        assert result["status"] == "PASS"
-        assert "No handler files changed" in result["message"]
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no entry points changed"
+        assert result["details"] == []
 
     @patch('architectural_duplication_handler.get_github_token')
     @patch('architectural_duplication_handler.fetch_pr_file_diff')
@@ -781,3 +782,190 @@ def test_arch_dup_passes_provider_to_scope_resolvers(provider, repository, ado_k
     owners.assert_called_once_with(repository, provider=provider)
     assert kb.call_args.kwargs["workspace_ids"] == ["ws-a", "ws-b"]
     assert summarize.call_args.kwargs["workspace_id"] == "ws-a"
+
+
+class TestPolyglotEntryPoints:
+    """Entry points in every language are evaluated and every code-map doc
+    type is searched (ADR-064)."""
+
+    def _run(self, changed_files, fetch=None, **kwargs):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(handler_module, 'get_github_token', return_value="tok"))
+            fetch_mock = stack.enter_context(patch.object(
+                handler_module, 'fetch_pr_file_diff',
+                side_effect=fetch or (lambda repo, pr, path, tok: f"diff --git a/{path} b/{path}\n+x"),
+            ))
+            stack.enter_context(patch(
+                'shared.pr_check_scope.resolve_pr_check_workspace_scope', return_value=None,
+            ))
+            stack.enter_context(patch(
+                'shared.pr_check_scope.find_workspaces_for_repo', return_value=[],
+            ))
+            summarize = stack.enter_context(patch.object(
+                handler_module, 'summarize_pr_with_claude', return_value="manages orders",
+            ))
+            stack.enter_context(patch.object(
+                handler_module, 'extract_functional_keywords', return_value=["order management"],
+            ))
+            kb = stack.enter_context(patch.object(
+                handler_module, 'query_knowledge_base', return_value={"answer": "", "sources": []},
+            ))
+            analyze = stack.enter_context(patch.object(
+                handler_module, 'analyze_similarity_with_claude',
+                return_value={"hasSimilar": False, "findings": []},
+            ))
+            result = check_architectural_duplication(
+                "ARCHITECTURAL_DUPLICATION", 7, "owner/repo", changed_files,
+                "qkb", "/p", **kwargs,
+            )
+        return result, {"summarize": summarize, "kb": kb, "analyze": analyze, "fetch": fetch_mock}
+
+    def test_java_controller_searches_every_code_map_type(self):
+        path = "src/main/java/com/acme/orders/OrderController.java"
+        result, m = self._run([path, "README.md"])
+
+        assert result["status"] == "PASS"
+        assert result["message"] == "No related functionality identified"
+        assert m["summarize"].call_args.args[1] == [path]
+        doc_types = m["kb"].call_args.kwargs["doc_types"]
+        assert "source-module-summary" in doc_types
+        assert "csharp-project-summary" in doc_types
+        assert "handler-group-summary" in doc_types
+        assert "code-map" in doc_types
+        assert m["analyze"].call_args.args[2] == [path]
+
+    @pytest.mark.parametrize("path", [
+        "cmd/api/main.go",
+        "src/Orders.Api/Controllers/OrdersController.cs",
+        "src/routes/orders.ts",
+        "lambda/hello/handler.py",
+    ])
+    def test_entry_point_in_each_language_is_evaluated(self, path):
+        result, m = self._run([path])
+
+        assert result["status"] == "PASS"
+        assert "changed files evaluated" not in result["message"]
+        m["summarize"].assert_called_once()
+        assert m["summarize"].call_args.args[1] == [path]
+        m["kb"].assert_called_once()
+
+    def test_service_module_only_is_not_evaluated(self):
+        result, m = self._run(["src/main/java/com/acme/orders/OrderService.java"])
+
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no entry points changed"
+        m["summarize"].assert_not_called()
+        m["kb"].assert_not_called()
+
+    def test_test_files_are_not_entry_points(self):
+        result, m = self._run([
+            "lambda/tests/unit/test_handler.py",
+            "src/test/java/com/acme/OrderControllerTest.java",
+        ])
+
+        assert result["status"] == "NOT_EVALUATED"
+        m["summarize"].assert_not_called()
+
+    def test_cap_marks_extra_entry_points_unread(self, monkeypatch):
+        monkeypatch.setenv("PR_CHECK_MAX_FILES_PER_CHECK", "1")
+        first, second = "cmd/api/main.go", "src/routes/orders.ts"
+        result, m = self._run([first, second])
+
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No related functionality identified (1 of 2 changed files evaluated)"
+        )
+        assert f"- `{second}`: not evaluated (over the per-check file limit of 1)" in result["details"]
+        assert m["summarize"].call_args.args[1] == [first]
+        assert m["fetch"].call_count == 1
+
+    def test_all_diffs_unavailable_is_not_evaluated(self):
+        def boom(repo, pr, path, tok):
+            raise Exception("GitHub API error: 502")
+
+        paths = ["cmd/api/main.go", "src/routes/orders.ts"]
+        result, m = self._run(paths, fetch=boom)
+
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: diff unavailable"
+        assert result["details"] == [
+            f"- `{p}`: not evaluated (diff unavailable)" for p in paths
+        ]
+        m["summarize"].assert_not_called()
+        m["kb"].assert_not_called()
+
+    def test_all_unread_mixed_reasons_summarised(self, monkeypatch):
+        monkeypatch.setenv("PR_CHECK_MAX_FILES_PER_CHECK", "1")
+
+        def boom(repo, pr, path, tok):
+            raise Exception("GitHub API error: 502")
+
+        result, _ = self._run(["cmd/api/main.go", "src/routes/orders.ts"], fetch=boom)
+
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == (
+            "Not evaluated: diff unavailable; over the per-check file limit of 1"
+        )
+        assert len(result["details"]) == 2
+
+    def test_partial_diff_unavailable_counts_unread(self):
+        good, bad = "cmd/api/main.go", "src/routes/orders.ts"
+
+        def fetch(repo, pr, path, tok):
+            if path == bad:
+                raise Exception("GitHub API error: 404")
+            return f"diff --git a/{path} b/{path}\n+x"
+
+        result, m = self._run([good, bad], fetch=fetch)
+
+        assert result["status"] == "PASS"
+        assert result["message"].endswith("(1 of 2 changed files evaluated)")
+        assert f"- `{bad}`: not evaluated (diff unavailable)" in result["details"]
+        assert m["summarize"].call_args.args[1] == [good]
+        assert bad not in m["summarize"].call_args.args[2]
+
+    def test_unread_clause_on_warn_and_parse_failed(self, monkeypatch):
+        monkeypatch.setenv("PR_CHECK_MAX_FILES_PER_CHECK", "1")
+        paths = ["cmd/api/main.go", "src/routes/orders.ts"]
+        for analysis, expected in [
+            ({"hasSimilar": True, "findings": [{
+                "changed_file": paths[0], "existing_ref": "other-team/billing/cmd/api/main.go",
+                "message": "same order management"}]},
+             "Similar implementations found across repos (1 of 2 changed files evaluated)"),
+            ({"hasSimilar": False, "findings": [], "parse_failed": True},
+             "Similarity analysis incomplete - manual review required (1 of 2 changed files evaluated)"),
+        ]:
+            with patch.object(handler_module, 'analyze_similarity_with_claude', return_value=analysis):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(handler_module, 'get_github_token', return_value="t"))
+                    stack.enter_context(patch.object(handler_module, 'fetch_pr_file_diff', return_value="+x"))
+                    stack.enter_context(patch('shared.pr_check_scope.resolve_pr_check_workspace_scope', return_value=None))
+                    stack.enter_context(patch('shared.pr_check_scope.find_workspaces_for_repo', return_value=[]))
+                    stack.enter_context(patch.object(handler_module, 'summarize_pr_with_claude', return_value="s"))
+                    stack.enter_context(patch.object(handler_module, 'extract_functional_keywords', return_value=["q"]))
+                    stack.enter_context(patch.object(handler_module, 'query_knowledge_base', return_value={"answer": "", "sources": []}))
+                    result = check_architectural_duplication(
+                        "ARCHITECTURAL_DUPLICATION", 7, "owner/repo", paths, "qkb", "/p",
+                    )
+            assert result["status"] == "WARN"
+            assert result["message"] == expected
+            assert f"- `{paths[1]}`: not evaluated (over the per-check file limit of 1)" in result["details"]
+
+    def test_classifier_config_exclude_patterns_respected(self):
+        result, m = self._run(
+            ["generated/cmd/api/main.go"],
+            classifier_config={"exclude_patterns": ["generated/*"]},
+        )
+
+        assert result["status"] == "NOT_EVALUATED"
+        m["summarize"].assert_not_called()
+
+
+def test_prompts_do_not_assume_lambda():
+    usage = handler_module.UsageTracker()
+    with patch.object(handler_module, 'call_bedrock', return_value=("summary", {})) as cb:
+        summarize_pr_with_claude("owner/repo", ["cmd/api/main.go"], {"cmd/api/main.go": "+x"}, usage)
+    prompt = cb.call_args.kwargs["prompt"]
+    assert "entry point" in prompt.lower()
+    assert "You are analyzing a GitHub pull request" not in prompt
+    assert "ENTRY POINTS CHANGED (handler, controller, endpoint): cmd/api/main.go" in prompt

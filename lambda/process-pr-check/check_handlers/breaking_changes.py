@@ -10,6 +10,7 @@ confidence (handler name + queue/topic/invocation explicitly mentioned).
 
 import json
 import logging
+import os
 from typing import Dict, List, Any, Literal, Mapping, Optional, Set, Tuple
 from collections import defaultdict
 
@@ -27,13 +28,39 @@ lambda_client = boto3.client("lambda")
 ChangeType = Literal["schema", "logic", "infra"]
 ConfidenceLevel = Literal["HIGH", "MEDIUM", "LOW"]
 
+# Code-map summary types the heuristic plane retrieves consumers from: the
+# entry-point and infrastructure summaries every code-map backend writes, in
+# every language (Python handler groups, TS/Java/Go source modules, C#
+# projects, TS API routes, Terraform/CloudFormation, Kubernetes/Helm). All are
+# lanes of shared.retrieval.CODE_MAP_TYPES (ADR-033), so they are indexed.
+HEURISTIC_DOC_TYPES: Tuple[str, ...] = (
+    "handler-group-summary",
+    "source-module-summary",
+    "csharp-project-summary",
+    "api-routes-summary",
+    "infrastructure-summary",
+    "kubernetes-summary",
+)
+
+# Entry-point file stems that name a framework convention rather than the unit
+# ("main", "index", "app"). The heuristic keys its KB query and its
+# confidence match on the name, so a generic stem would collide across units
+# and substring-match unrelated text; the parent directory names the unit.
+_GENERIC_ENTRY_STEMS = frozenset({
+    "main", "index", "app", "server", "handler", "program", "__main__",
+    "lambda_function", "wsgi", "asgi", "manage", "lib", "route", "config",
+})
+
 
 class KbVectorResult:
     """Vector search result with metadata."""
-    def __init__(self, score: float, text: str, source: str):
+    def __init__(self, score: float, text: str, source: str, doc_type: Optional[str] = None):
         self.score = score
         self.text = text
         self.source = source
+        # query-kb raw results carry the vector ``type``; None for results
+        # without one (filtering then falls back to the source label).
+        self.doc_type = doc_type
 
 
 class Dependency:
@@ -78,7 +105,8 @@ def query_vector_search(
         )
         return []
 
-    # Invoke query-kb in RAW mode, scoped to handler-group-summaries only so that
+    # Invoke query-kb in RAW mode, scoped to the entry-point / infrastructure
+    # code-map summaries (HEURISTIC_DOC_TYPES, every language) so that
     # docs/markdown/yaml cannot masquerade as consumers (name + "invoke" in a doc
     # is not a real dependency). The standalone vector-query Lambda was folded
     # into query-kb (S3 Vectors search runs in-process there); process-pr-check
@@ -93,7 +121,7 @@ def query_vector_search(
         "query": query,
         "topK": top_k,
         "raw": True,
-        "docTypes": ["handler-group-summary"],
+        "docTypes": list(HEURISTIC_DOC_TYPES),
         "workspaceIds": workspace_ids,
         "hybrid": True,
     }
@@ -133,7 +161,8 @@ def query_vector_search(
             KbVectorResult(
                 score=r.get("score", 0.0),
                 text=r.get("text", ""),
-                source=r.get("source", "")
+                source=r.get("source", ""),
+                doc_type=r.get("type"),
             )
             for r in results
         ]
@@ -143,40 +172,57 @@ def query_vector_search(
         raise
 
 
-def extract_handler_name(file_path: str) -> str:
+def extract_handler_name(file_path: str, config: Any = None) -> str:
     """
-    Extract handler name from file path.
+    Extract the unit name the heuristic queries consumers for.
+
+    Classification is by path only (``shared.source_files``), in any language.
+    ``config`` is an optional ``ClassifierConfig``.
 
     Examples:
         lambda/hello/handler.py -> hello
         lambda/analyze-pr/handler.py -> analyze-pr
+        cmd/orders/main.go -> orders
+        src/main/java/com/acme/OrderController.java -> OrderController
+        lambda/workspace-management/main.py -> workspace-management
         terraform/lambda.tf -> lambda
+        charts/app/templates/deployment.yaml -> deployment
     """
-    parts = file_path.split("/")
+    from shared.source_files import classify_file, entry_point_name, is_entry_point
 
-    # Lambda handler: lambda/<name>/handler.py -> <name>
-    if len(parts) >= 3 and parts[0] == "lambda" and parts[2] == "handler.py":
-        return parts[1]
+    cf = classify_file(file_path, config)
+    parts = [p for p in file_path.replace("\\", "/").split("/") if p]
+    if is_entry_point(cf):
+        name = entry_point_name(cf)
+        # A framework-convention stem (main.py, index.ts, app.js) names no
+        # unit; the enclosing directory does.
+        if name.lower() in _GENERIC_ENTRY_STEMS and len(parts) >= 2:
+            return parts[-2]
+        return name
 
-    # Terraform file: terraform/<name>.tf -> <name>
-    if parts[0] == "terraform" and parts[-1].endswith(".tf"):
-        return parts[-1].replace(".tf", "")
-
-    # Fallback: use last part without extension
-    return parts[-1].replace(".py", "").replace(".tf", "")
+    # IaC (terraform/<name>.tf -> <name>), modules and everything else: the
+    # file stem.
+    basename = parts[-1] if parts else file_path
+    return os.path.splitext(basename)[0] or basename or file_path
 
 
-def detect_change_type(file_path: str) -> ChangeType:
-    """Detect change type from file path."""
-    # Terraform infrastructure changes
-    if file_path.startswith("terraform/") and file_path.endswith(".tf"):
+def detect_change_type(file_path: str, config: Any = None) -> ChangeType:
+    """Detect change type from the file's classified kind and role.
+
+    IaC in any tool (Terraform, CloudFormation, Kubernetes, Helm, Dockerfile)
+    is ``infra``; an entry point in any language is ``logic``; otherwise a
+    schema/model path is ``schema`` and any other module is ``logic``.
+    """
+    from shared.source_files import KIND_IAC, classify_file, is_entry_point
+
+    cf = classify_file(file_path, config)
+    if cf.kind == KIND_IAC:
         return "infra"
 
-    # Lambda handler changes (logic)
-    if file_path.startswith("lambda/") and file_path.endswith("/handler.py"):
+    if is_entry_point(cf):
         return "logic"
 
-    # Schema changes (we don't have separate schema files in Python, but check for models/schemas)
+    # Schema changes: models/schemas by path, in any language.
     if "schema" in file_path.lower() or "model" in file_path.lower():
         return "schema"
 
@@ -185,16 +231,27 @@ def detect_change_type(file_path: str) -> ChangeType:
 
 def filter_handler_summaries(results: List[KbVectorResult]) -> List[KbVectorResult]:
     """
-    Filter KB results to only handler-group-summary types.
+    Filter KB results to the heuristic's entry-point summary types.
 
-    Filters out generic architectural descriptions (code-map, repo-overview).
+    A result that carries its vector type is kept when the type is one of
+    ``HEURISTIC_DOC_TYPES`` (or the hybrid symbol-graph block). The source
+    label is not used for typed results: query-kb labels handler-group and
+    infrastructure summaries "Code map - <repo>", which a label filter would
+    drop. Results without a type fall back to the label filter, which removes
+    generic architectural descriptions (code-map, repo-overview).
     """
     filtered = []
 
     for result in results:
+        doc_type = getattr(result, "doc_type", None)
+        if doc_type:
+            if doc_type in HEURISTIC_DOC_TYPES or doc_type == "symbol-graph":
+                filtered.append(result)
+            continue
+
         source_lower = result.source.lower()
 
-        # Keep only handler-group summaries, filter out code-maps and repo overviews
+        # Keep only entry-point summaries, filter out code-maps and repo overviews
         is_code_map = "code-map" in source_lower or "code map" in source_lower
         is_repo_overview = "repo-overview" in source_lower or "repo overview" in source_lower
 
@@ -294,6 +351,87 @@ def _plane1_file_scope(changed_files: List[str]) -> List[str]:
         f for f in changed_files
         if f.endswith(_PLANE1_CODE_EXTENSIONS) and not _is_plane1_test_file(f)
     ]
+
+
+# PASS wording when no consumer was found. The heuristic is a low-confidence
+# supplement and must never claim safety on its own (ADR-054): the plane-1
+# wording below is used only when plane 1 actually read files.
+_PASS_MESSAGE = "No dependencies found - safe to modify"
+HEURISTIC_ONLY_PASS_MESSAGE = (
+    "No consumers found by the low-confidence heuristic "
+    "(no symbol-graph coverage for these files)"
+)
+_HEURISTIC_ONLY_DETAIL = (
+    "No symbol-graph coverage: only the low-confidence heuristic ran, "
+    "so this is not a safety verdict."
+)
+_SAFE_TO_MERGE_DETAIL = "Changes appear safe to merge."
+
+
+# Reason vocabulary for changed files neither plane reads (ADR-064). The
+# heuristic plane reads entry points and IaC; plane 1 reads every non-test
+# module of a symbol-graph language. What is left is a module of a language
+# with no symbol-graph extractor.
+_REASON_NO_ENTRY_POINTS = "no entry points changed"
+_REASON_NO_EXTRACTOR = "no symbol-graph extractor for {languages}"
+# Plane 1 could not run (workspace scope unresolved): files only plane 1
+# would have read are unread.
+_REASON_GRAPH_UNAVAILABLE = "symbol graph unavailable"
+
+
+def _uncovered_reason(cf: Any) -> str:
+    """Reason a classified source/IaC file is read by neither plane."""
+    from shared.source_files import display_language
+
+    if cf.path.endswith(_PLANE1_CODE_EXTENSIONS):
+        # A symbol-graph language excluded from plane 1 by its test markers.
+        return _REASON_NO_ENTRY_POINTS
+    return (
+        f"{_REASON_NO_ENTRY_POINTS}; "
+        f"{_REASON_NO_EXTRACTOR.format(languages=display_language(cf.language))}"
+    )
+
+
+def _unread_detail_lines(unread: Mapping[str, str]) -> List[str]:
+    return [f"- `{path}`: not evaluated ({reason})" for path, reason in unread.items()]
+
+
+def _not_evaluated_summary(unread: Mapping[str, str]) -> str:
+    """One reason summary for a check that read no file, naming the
+    languages that have no symbol-graph extractor."""
+    from shared.source_files import classify_file, display_language
+
+    no_extractor_langs = sorted({
+        display_language(classify_file(path).language)
+        for path, reason in unread.items()
+        if "symbol-graph extractor" in reason
+    })
+    parts: List[str] = []
+    if any(r.startswith(_REASON_NO_ENTRY_POINTS) for r in unread.values()):
+        parts.append(_REASON_NO_ENTRY_POINTS)
+    if no_extractor_langs:
+        parts.append(_REASON_NO_EXTRACTOR.format(languages=", ".join(no_extractor_langs)))
+    if any(r == _REASON_GRAPH_UNAVAILABLE for r in unread.values()):
+        parts.append(_REASON_GRAPH_UNAVAILABLE)
+    if any(r == "analysis failed" for r in unread.values()):
+        parts.append("analysis failed")
+    return "; ".join(parts) or _REASON_NO_ENTRY_POINTS
+
+
+def _not_evaluated_result(
+    check_type: str,
+    unread: Mapping[str, str],
+    findings: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """NOT_EVALUATED: triggered, but neither plane read any changed file."""
+    return {
+        "checkType": check_type,
+        "status": "NOT_EVALUATED",
+        "message": f"Not evaluated: {_not_evaluated_summary(unread)}",
+        "details": _unread_detail_lines(unread),
+        "findings": list(findings or []),
+        "usage": UsageTracker(),
+    }
 
 
 def _block_base_lines(block: Any) -> List[int]:
@@ -717,6 +855,7 @@ def check_breaking_changes(
     ado_project: str | None = None,
     ado_repo: str | None = None,
     reader: Any = None,
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Breaking Changes check handler.
@@ -766,29 +905,43 @@ def check_breaking_changes(
     cannot be compared WARNs for manual review; a body-only change lists the
     consumers in ``details`` without changing the status.
 
-    Scope is split by plane (ADR-054/ADR-055). The heuristic path keeps the
-    handler.py + terraform ``relevant_files`` set (handler-named by
-    construction). The plane-1 symbol-graph path scans ALL changed non-test
+    Scope is split by plane (ADR-054/ADR-055). The heuristic path's
+    ``relevant_files`` are the changed entry points (any language) and IaC
+    files (any tool), classified by path with ``shared.source_files``
+    (``classifier_config`` is ``ClassifierConfig.to_dict()`` from the check
+    job; None means defaults). The plane-1 symbol-graph path scans ALL changed non-test
     Python under ``lambda/`` -- crucially ``shared/*.py`` and non-handler
     modules -- so a change to a high-fan-out shared symbol surfaces its real
     cross-file consumers; a PR touching only ``shared/*.py`` still runs plane 1
     instead of short-circuiting to PASS. ``reader`` is injectable for tests;
     production leaves it ``None`` and plane 1 imports ``symbol_graph_reader``.
+
+    Coverage accounting (ADR-064): a changed source or IaC file neither plane
+    reads (a module in a language with no symbol-graph extractor, or an
+    entry point whose KB query failed) is listed in ``details`` as not
+    evaluated and the message carries a code-computed "(n of m changed files
+    evaluated)" clause. When no file was read the status is NOT_EVALUATED,
+    never PASS: the heuristic alone must not produce a "safe" verdict over
+    files it did not read (ADR-054).
     """
     logger.info(
         f"Running breaking changes check for PR #{pr_number} "
         f"(provider={provider})"
     )
 
-    # Heuristic scope (handler-to-handler runtime topology via KB
-    # handler-group-summaries): handler.py + terraform only. This path is
-    # handler-named by construction, so plane-1 widening must NOT leak into it.
+    from shared.source_files import (
+        KIND_IAC, ClassifierConfig, classify_files, is_entry_point, is_evaluable,
+    )
+
+    cfg = ClassifierConfig.from_dict(classifier_config)
+    classified = classify_files(changed_files, cfg)
+
+    # Heuristic scope (entry-point-to-entry-point runtime topology via KB
+    # entry-point / infrastructure summaries): changed entry points in any
+    # language plus IaC in any tool. This path is entry-point-named by
+    # construction, so plane-1 widening must NOT leak into it.
     relevant_files = [
-        f for f in changed_files
-        if (
-            (f.startswith("lambda/") and f.endswith("/handler.py") and "/tests/" not in f)
-            or (f.startswith("terraform/") and f.endswith(".tf"))
-        )
+        cf.path for cf in classified if is_entry_point(cf) or cf.kind == KIND_IAC
     ]
 
     # Plane-1 scope (symbol graph): all changed non-test Python under lambda/,
@@ -798,7 +951,24 @@ def check_breaking_changes(
     # must not short-circuit it to PASS.
     plane1_files = _plane1_file_scope(changed_files)
 
+    # Changed source/IaC files neither plane reads: kept for the coverage
+    # clause and the per-file "not evaluated" details (ADR-064, ADR-032).
+    covered = set(relevant_files) | set(plane1_files)
+    unread: Dict[str, str] = {}
+    for cf in classified:
+        if is_evaluable(cf) and cf.path not in covered and cf.path not in unread:
+            unread[cf.path] = _uncovered_reason(cf)
+    triggered = list(dict.fromkeys(
+        [cf.path for cf in classified if is_evaluable(cf)] + relevant_files + plane1_files
+    ))
+
     if not relevant_files and not plane1_files:
+        if unread:
+            logger.info(
+                f"[breaking-changes] Not evaluated for PR #{pr_number}: "
+                f"{len(unread)} changed file(s) outside both planes"
+            )
+            return _not_evaluated_result(check_type, unread)
         return {
             "checkType": check_type,
             "status": "PASS",
@@ -829,14 +999,23 @@ def check_breaking_changes(
             f"{scope_exc}. Failing closed -- consumer detection skipped."
         )
 
+    # Plane 1 runs only with a resolved scope. Without one, files only plane 1
+    # would read are unread, never silently counted as covered (ADR-054).
+    plane1_ran = bool(scope_workspace_ids and plane1_files)
+    if not plane1_ran:
+        heuristic_set = set(relevant_files)
+        for f in plane1_files:
+            if f not in heuristic_set and f not in unread:
+                unread[f] = _REASON_GRAPH_UNAVAILABLE
+
     # Group files by handler and change type
     changes_by_handler: Dict[str, Dict[str, Any]] = defaultdict(
         lambda: {"files": [], "change_types": set()}
     )
 
     for file in relevant_files:
-        handler_name = extract_handler_name(file)
-        change_type = detect_change_type(file)
+        handler_name = extract_handler_name(file, cfg)
+        change_type = detect_change_type(file, cfg)
 
         changes_by_handler[handler_name]["files"].append(file)
         changes_by_handler[handler_name]["change_types"].add(change_type)
@@ -865,7 +1044,7 @@ def check_breaking_changes(
                 workspace_ids=scope_workspace_ids,
             )
 
-            # Filter to handler-group-summary only
+            # Filter to the heuristic's entry-point summary types only
             filtered_results = filter_handler_summaries(raw_results)
 
             logger.info(
@@ -889,6 +1068,12 @@ def check_breaking_changes(
 
         except Exception as e:
             logger.error(f"Error querying dependencies for {handler_name}: {e}")
+            # A failed query read nothing for this unit. Plane 1 still reads
+            # its symbol-graph files; any other file is unread, so the failure
+            # can never leave a PASS over it on its own (ADR-054).
+            for failed in change_data["files"]:
+                if (not plane1_ran or failed not in plane1_files) and failed not in unread:
+                    unread[failed] = "analysis failed"
 
     # Build response based on findings
     details = []
@@ -923,7 +1108,7 @@ def check_breaking_changes(
     else:
         # No HIGH confidence dependencies found
         status = "PASS"
-        message = "No dependencies found - safe to modify"
+        message = _PASS_MESSAGE
 
         # Collect all unique change types
         all_change_types = set()
@@ -937,7 +1122,7 @@ def check_breaking_changes(
             details.append("")
             details.append("No direct consumers detected in knowledge base.")
             details.append("These may be new handlers, internal-only, or not yet documented.")
-            details.append("Changes appear safe to merge.")
+            details.append(_SAFE_TO_MERGE_DETAIL)
         else:
             # Plane-1-only PR (e.g. shared/*.py): the handler heuristic has
             # nothing to say; the symbol-graph section below carries the result.
@@ -1160,6 +1345,32 @@ def check_breaking_changes(
         if body_consumers and "safe to modify" in message:
             # Still a PASS: say why consumers are listed without a warning.
             message = "No contract changes for consumers in other repos"
+
+    # The heuristic alone never claims safety (ADR-054). Plane 1 "read" files
+    # only when it ran (scope resolved and plane-1 files present).
+    if status == "PASS":
+        read_paths = [p for p in triggered if p not in unread]
+        if not plane1_ran:
+            if message == _PASS_MESSAGE:
+                message = HEURISTIC_ONLY_PASS_MESSAGE
+                details = [
+                    _HEURISTIC_ONLY_DETAIL if d == _SAFE_TO_MERGE_DETAIL else d
+                    for d in details
+                ]
+        else:
+            heuristic_only = [p for p in read_paths if p not in plane1_files]
+            if heuristic_only:
+                message = f"{message} (heuristic only for: {', '.join(heuristic_only)})"
+
+    if unread:
+        n_total = len(triggered)
+        n_read = n_total - len(unread)
+        if n_read == 0:
+            return _not_evaluated_result(check_type, unread, findings=findings)
+        # Count computed here, never by a model (ADR-032).
+        message = f"{message} ({n_read} of {n_total} changed files evaluated)"
+        details.append("")
+        details.extend(_unread_detail_lines(unread))
 
     # BREAKING_CHANGES doesn't use Claude, return empty usage tracker
     return {

@@ -50,8 +50,7 @@ queue_check_jobs = handler_module.queue_check_jobs
 fetch_repo_config = handler_module.fetch_repo_config
 get_backend_from_config = handler_module.get_backend_from_config
 get_source_roots_from_config = handler_module.get_source_roots_from_config
-BackendPatterns = handler_module.BackendPatterns
-BACKEND_PATTERNS = handler_module.BACKEND_PATTERNS
+KNOWN_BACKENDS = handler_module.KNOWN_BACKENDS
 
 
 class TestSchemas:
@@ -892,22 +891,21 @@ class TestParseChangedFiles:
         assert CheckType.TEST_COVERAGE.value in result["checks_to_run"]
         assert CheckType.ARCHITECTURAL_DUPLICATION.value in result["checks_to_run"]
 
-    def test_source_roots_override_recognizes_root_package(self):
-        """A .outcomeops.yaml source_roots override makes a root-level package
-        (not under lambda/ or src/) count as source, so BREAKING_CHANGES
-        dispatches -- the fix that lets a shared-lib-style repo PR be checked."""
+    def test_root_package_is_source_without_override(self):
+        """A root-level package (not under lambda/ or src/) is source by
+        classification alone (ADR-064), so BREAKING_CHANGES dispatches with
+        or without a .outcomeops.yaml source_roots override."""
         files = [
             GitHubFile(filename="shared_lib/math_utils.py", status="modified",
                        additions=2, deletions=1, changes=3)
         ]
-        # Without the override: not in a python source_dir -> no BREAKING_CHANGES.
         no_override = parse_changed_files(files, backend="python")
-        assert CheckType.BREAKING_CHANGES.value not in no_override["checks_to_run"]
-        # With the override: recognized as source -> BREAKING_CHANGES dispatches.
+        assert CheckType.BREAKING_CHANGES.value in no_override["checks_to_run"]
+        assert CheckType.ADR_COMPLIANCE.value in no_override["checks_to_run"]
+        # The legacy source_roots parameter is still accepted.
         with_override = parse_changed_files(
             files, backend="python", source_roots=["shared_lib"])
-        assert CheckType.BREAKING_CHANGES.value in with_override["checks_to_run"]
-        assert CheckType.ADR_COMPLIANCE.value in with_override["checks_to_run"]
+        assert set(with_override["checks_to_run"]) == set(no_override["checks_to_run"])
 
     def test_get_source_roots_from_config(self):
         assert get_source_roots_from_config(
@@ -917,30 +915,167 @@ class TestParseChangedFiles:
         assert get_source_roots_from_config(None) == []
 
 
-class TestBackendPatterns:
-    """Test backend-specific file pattern configuration."""
+class TestKnownBackends:
+    """The backend names get_backend_from_config accepts."""
 
-    def test_backend_patterns_exist(self):
-        """Test that all expected backends have patterns defined."""
-        assert "python" in BACKEND_PATTERNS
-        assert "java" in BACKEND_PATTERNS
-        assert "typescript" in BACKEND_PATTERNS
+    def test_known_backends(self):
+        for name in ("python", "java", "typescript", "csharp", "go"):
+            assert name in KNOWN_BACKENDS
 
-    def test_java_patterns(self):
-        """Test Java backend patterns."""
-        patterns = BACKEND_PATTERNS["java"]
-        assert "src/main/java/" in patterns.source_dirs
-        assert ".java" in patterns.source_extensions
-        assert "src/test/java/" in patterns.test_dirs
-        assert "*Controller.java" in patterns.handler_patterns
 
-    def test_typescript_patterns(self):
-        """Test TypeScript backend patterns."""
-        patterns = BACKEND_PATTERNS["typescript"]
-        assert "src/" in patterns.source_dirs
-        assert ".ts" in patterns.source_extensions
-        assert "test/" in patterns.test_dirs
-        assert "*.spec.ts" in patterns.test_patterns
+def _gh_file(path, status="modified"):
+    return GitHubFile(filename=path, status=status, additions=1, deletions=0, changes=1)
+
+
+_ADR = CheckType.ADR_COMPLIANCE.value
+_README = CheckType.README_FRESHNESS.value
+_TESTCOV = CheckType.TEST_COVERAGE.value
+_BREAK = CheckType.BREAKING_CHANGES.value
+_DUP = CheckType.ARCHITECTURAL_DUPLICATION.value
+_LIC = CheckType.LICENSE_COMPLIANCE.value
+
+
+class TestParseChangedFilesClassifier:
+    """Per-file classifier triggers (ADR-064): the configured backend no
+    longer gates which checks run."""
+
+    @pytest.mark.parametrize("path,expected", [
+        # Java controller (entry point) and service (module)
+        ("src/main/java/com/example/PetController.java",
+         {_ADR, _README, _TESTCOV, _BREAK, _DUP, _LIC}),
+        ("src/main/java/com/example/PetService.java",
+         {_ADR, _README, _BREAK, _LIC}),
+        # Go cmd main (entry point) and package module
+        ("cmd/api/main.go", {_ADR, _README, _TESTCOV, _BREAK, _DUP, _LIC}),
+        ("internal/store/store.go", {_ADR, _README, _BREAK, _LIC}),
+        # C# controller
+        ("src/Api/Controllers/OrderController.cs",
+         {_ADR, _README, _TESTCOV, _BREAK, _DUP, _LIC}),
+        # TypeScript route (entry point) and lib module
+        ("src/routes/users.ts", {_ADR, _README, _TESTCOV, _BREAK, _DUP, _LIC}),
+        ("src/lib/format.ts", {_ADR, _README, _BREAK, _LIC}),
+        # Python Lambda handler and src/ package module
+        ("lambda/orders/handler.py", {_ADR, _README, _TESTCOV, _BREAK, _DUP, _LIC}),
+        ("src/pkg/mod.py", {_ADR, _README, _BREAK, _LIC}),
+        # Terraform outside terraform/ and a Helm template (IaC)
+        ("infra/main.tf", {_ADR, _README, _BREAK}),
+        ("charts/app/templates/deployment.yaml", {_ADR, _README, _BREAK}),
+        # Docs-only and test-only
+        ("docs/guide.md", {_README, _LIC}),
+        ("tests/test_orders.py", {_LIC}),
+    ])
+    def test_exact_checks_per_file_kind(self, path, expected):
+        result = parse_changed_files([_gh_file(path)], backend="python")
+        assert set(result["checks_to_run"]) == expected
+
+    def test_added_entry_point_skips_breaking_changes(self):
+        result = parse_changed_files([_gh_file("cmd/api/main.go", "added")])
+        assert set(result["checks_to_run"]) == {_ADR, _README, _TESTCOV, _DUP, _LIC}
+
+    def test_removed_entry_point_skips_duplication(self):
+        result = parse_changed_files([_gh_file("src/routes/users.ts", "removed")])
+        assert _BREAK in result["checks_to_run"]
+        assert _DUP not in result["checks_to_run"]
+
+    def test_typescript_file_in_python_repo_triggers_adr_compliance(self):
+        result = parse_changed_files(
+            [_gh_file("web/src/lib/format.ts")], backend="python",
+        )
+        assert _ADR in result["checks_to_run"]
+        assert _BREAK in result["checks_to_run"]
+
+    def test_polyglot_pr_triggers_union(self):
+        files = [_gh_file("docs/guide.md"), _gh_file("cmd/api/main.go", "added")]
+        result = parse_changed_files(files, backend="java")
+        assert set(result["checks_to_run"]) == {_ADR, _README, _TESTCOV, _DUP, _LIC}
+
+    def test_empty_file_list(self):
+        result = parse_changed_files([])
+        assert result == {"changed_files": [], "checks_to_run": []}
+
+    def test_none_classifier_config_uses_defaults(self):
+        result = parse_changed_files(
+            [_gh_file("terraform/main.tf")], classifier_config=None,
+        )
+        assert set(result["checks_to_run"]) == {_ADR, _README, _BREAK}
+
+    def test_exclude_patterns_suppress_triggers(self):
+        cfg = handler_module.ClassifierConfig(
+            exclude_patterns=("generated/*",)
+        ).to_dict()
+        result = parse_changed_files(
+            [_gh_file("generated/client.py")], classifier_config=cfg,
+        )
+        assert _ADR not in result["checks_to_run"]
+        assert _BREAK not in result["checks_to_run"]
+
+    def test_legacy_source_roots_merged_when_config_has_none(self):
+        """source_roots is folded into the classifier config only when the
+        config carries none, and never changes triggers for a code file."""
+        cfg = handler_module.ClassifierConfig().to_dict()
+        with patch.object(handler_module, "classify_file",
+                          wraps=handler_module.classify_file) as spy:
+            parse_changed_files(
+                [_gh_file("app/x.py")], source_roots=["app", ""],
+                classifier_config=cfg,
+            )
+        used_cfg = spy.call_args.args[1]
+        assert used_cfg.source_roots == ("app",)
+
+    def test_config_source_roots_win_over_legacy_parameter(self):
+        cfg = handler_module.ClassifierConfig(source_roots=("pkg",)).to_dict()
+        with patch.object(handler_module, "classify_file",
+                          wraps=handler_module.classify_file) as spy:
+            parse_changed_files(
+                [_gh_file("pkg/x.py")], source_roots=["other"],
+                classifier_config=cfg,
+            )
+        assert spy.call_args.args[1].source_roots == ("pkg",)
+
+
+class TestQueueCheckJobsClassifierConfig:
+    """Every queued job carries the repo's classifier config (ADR-064)."""
+
+    @patch('analyze_pr_handler.sqs_client')
+    @patch('analyze_pr_handler.ssm_client')
+    def test_classifier_config_in_every_message(self, mock_ssm, mock_sqs):
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "https://sqs/q"}}
+        cfg = handler_module.ClassifierConfig(
+            source_roots=("app",), infra_dir="infra",
+        ).to_dict()
+        queued = queue_check_jobs(
+            "owner/repo", 3, ["ADR_COMPLIANCE", "BREAKING_CHANGES"], ["app/x.py"],
+            head_sha="abc", classifier_config=cfg,
+        )
+        assert queued == 2
+        for call in mock_sqs.send_message.call_args_list:
+            body = json.loads(call.kwargs["MessageBody"])
+            # The body is dumped by field name, like every other CheckJob field.
+            assert body["classifier_config"] == cfg
+            assert CheckJob(**body).classifier_config == cfg
+
+    @patch('analyze_pr_handler.sqs_client')
+    @patch('analyze_pr_handler.ssm_client')
+    def test_default_classifier_config_is_none(self, mock_ssm, mock_sqs):
+        mock_ssm.get_parameter.return_value = {"Parameter": {"Value": "https://sqs/q"}}
+        queue_check_jobs("owner/repo", 3, ["ADR_COMPLIANCE"], [])
+        body = json.loads(mock_sqs.send_message.call_args.kwargs["MessageBody"])
+        assert body["classifier_config"] is None
+
+    def test_job_without_classifier_config_still_validates(self):
+        job = CheckJob(**{
+            "checkType": "ADR_COMPLIANCE", "pr_number": 1,
+            "repository": "owner/repo", "changedFiles": ["a.py"],
+        })
+        assert job.classifier_config is None
+
+    def test_job_accepts_alias_key(self):
+        job = CheckJob(**{
+            "checkType": "ADR_COMPLIANCE", "pr_number": 1,
+            "repository": "owner/repo", "changedFiles": ["a.py"],
+            "classifierConfig": {"infra_dir": "infra"},
+        })
+        assert job.classifier_config == {"infra_dir": "infra"}
 
 
 class TestParseChangedFilesJava:
@@ -1960,3 +2095,108 @@ class TestGitLabCheckJobQueueing:
             "connection_id": "conn-1",
         }, None)
         mock_gitlab_handler.assert_called_once()
+
+
+class TestClassifierConfigWiring:
+    """Each provider path builds the classifier config from the fetched
+    .outcomeops.yaml and passes it to queue_check_jobs (ADR-064)."""
+
+    _YAML = (
+        b"code_generation:\n  backend: python\n  source_roots: [app]\n"
+        b"infrastructure:\n  directory: infra\n  tool: terraform\n"
+    )
+    _EXPECTED = {
+        "source_roots": ["app"], "exclude_patterns": [],
+        "infra_dir": "infra", "infra_tool": "terraform",
+    }
+
+    @patch('analyze_pr_handler.queue_check_jobs', return_value=1)
+    @patch('analyze_pr_handler.post_pr_comment', return_value={"id": 1})
+    @patch('analyze_pr_handler.fetch_pr_files')
+    @patch('analyze_pr_handler.fetch_repo_config')
+    @patch('analyze_pr_handler.fetch_pull_request')
+    @patch('analyze_pr_handler.get_github_token', return_value="tok")
+    def test_github_path_passes_classifier_config(
+        self, _tok, mock_pr, mock_cfg, mock_files, _post, mock_queue,
+    ):
+        import yaml as _yaml
+        mock_pr.return_value = GitHubPullRequest(
+            number=5, title="t", html_url="https://github.com/o/r/pull/5",
+            base={"ref": "main"}, head={"ref": "f", "sha": "s"},
+        )
+        mock_cfg.return_value = _yaml.safe_load(self._YAML)
+        # A TypeScript file in a "python" repo still triggers checks.
+        mock_files.return_value = [_gh_file("web/src/lib/format.ts")]
+        handler({"pr_number": 5, "repository": "o/r"}, None)
+        args, kwargs = mock_queue.call_args
+        assert kwargs["classifier_config"] == self._EXPECTED
+        assert "ADR_COMPLIANCE" in args[2]
+
+    @patch('analyze_pr_handler.queue_check_jobs', return_value=1)
+    @patch('analyze_pr_handler.post_pr_comment', return_value={"id": 1})
+    @patch('analyze_pr_handler.fetch_pr_files')
+    @patch('analyze_pr_handler.fetch_repo_config', return_value=None)
+    @patch('analyze_pr_handler.fetch_pull_request')
+    @patch('analyze_pr_handler.get_github_token', return_value="tok")
+    def test_github_path_no_repo_config_uses_defaults(
+        self, _tok, mock_pr, _cfg, mock_files, _post, mock_queue,
+    ):
+        mock_pr.return_value = GitHubPullRequest(
+            number=5, title="t", html_url="https://github.com/o/r/pull/5",
+            base={"ref": "main"}, head={"ref": "f", "sha": "s"},
+        )
+        mock_files.return_value = [_gh_file("cmd/api/main.go")]
+        handler({"pr_number": 5, "repository": "o/r"}, None)
+        _, kwargs = mock_queue.call_args
+        assert kwargs["classifier_config"] == (
+            handler_module.ClassifierConfig().to_dict()
+        )
+
+    @patch('analyze_pr_handler.queue_check_jobs', return_value=1)
+    @patch('analyze_pr_handler._upsert_ado_comment')
+    @patch('analyze_pr_handler._refresh_ado_access_token', return_value="ado-tok")
+    def test_ado_path_passes_classifier_config(self, _r, _p, mock_queue):
+        from shared.pr_metadata import PRMetadata
+        fake_pr = PRMetadata(
+            head_sha="h", base_sha="b", base_branch="main",
+            changed_files=["app/x.py"], author="u", title="t",
+        )
+        request = AnalyzePrRequest(
+            pr_number=42, repository="example-org/example-project/example-repo",
+            provider="azure_devops", connection_id="conn-xyz",
+            ado_org="example-org", ado_project="example-project",
+            ado_repo="example-repo",
+        )
+        with patch("shared.pr_metadata.fetch_pr_metadata", return_value=fake_pr), \
+             patch("shared.source_fetch.fetch_file_at_sha", return_value=self._YAML):
+            handler_module._handle_azure_devops(request, 0.0)
+        _, kwargs = mock_queue.call_args
+        assert kwargs["classifier_config"] == self._EXPECTED
+
+    @patch('analyze_pr_handler.queue_check_jobs', return_value=1)
+    @patch('analyze_pr_handler._upsert_gitlab_comment')
+    def test_gitlab_path_passes_classifier_config(self, _upsert, mock_queue):
+        from shared.pr_metadata import PRMetadata
+        fake_pr = PRMetadata(
+            head_sha="h", base_sha="b", base_branch="main",
+            changed_files=["infra/main.tf"], author="u", title="t",
+        )
+        request = AnalyzePrRequest(
+            pr_number=7, repository="group/project",
+            provider="gitlab", connection_id="conn-1",
+        )
+        instance = MagicMock(base_url="https://gitlab.example.com")
+        with patch.dict(os.environ, {
+                "WORKSPACES_TABLE": "t", "OAUTH_KMS_KEY_ARN": "k"}), \
+             patch("shared.oauth.gitlab.instance_for_connection",
+                   return_value=instance), \
+             patch("shared.oauth.gitlab.get_valid_access_token",
+                   return_value="gl-tok"), \
+             patch("shared.pr_metadata.fetch_pr_metadata", return_value=fake_pr), \
+             patch("shared.source_fetch.fetch_file_at_sha", return_value=self._YAML), \
+             patch.object(handler_module, "_fetch_diffs_via_sha",
+                          return_value=({}, [])):
+            handler_module._handle_gitlab(request, 0.0)
+        args, kwargs = mock_queue.call_args
+        assert kwargs["classifier_config"] == self._EXPECTED
+        assert "ADR_COMPLIANCE" in args[2]
