@@ -13,7 +13,7 @@ Tests cover:
 - Handler with corresponding test file
 - Handler missing test file
 - Hyphen to underscore normalization
-- ADR reference extraction from KB response
+- ADR reference taken only from retrieved testing-ADR sources; "no standards" answers dropped
 - New format: require_tests / exclude_from_tests
 - Fetching all test files from repository
 - Excluding files from test requirements (e.g., Spring Data repositories)
@@ -226,7 +226,8 @@ class TestCheckTestCoverage:
     @patch('test_coverage_handler.fetch_outcomeops_yaml')
     @patch('test_coverage_handler.query_testing_standards')
     def test_python_handler_missing_test(self, mock_kb, mock_yaml, mock_token):
-        """Test: Python handler without test fails"""
+        """Test: Python handler without test warns when no testing ADR is
+        cited (only the language defaults expect the test)."""
         mock_token.return_value = "token"
         mock_yaml.return_value = {"code_generation": {"backend": "python"}}
         mock_kb.return_value = ("", None, {})  # 3-tuple: (answer, adr_ref, usage)
@@ -238,8 +239,10 @@ class TestCheckTestCoverage:
             query_kb_lambda_name="test-query-kb"
         )
 
-        assert result["status"] == "FAIL"
-        assert "1 source file(s) missing required tests" in result["message"]
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "1 source file(s) missing tests expected by Python default conventions"
+        )
         assert len(result["details"]) >= 1
         assert "new-handler" in result["details"][0]
 
@@ -431,7 +434,7 @@ class TestMessagesDoNotEmbedStatusGlyph:
         mock_token.return_value = "t"
         mock_yaml.return_value = {"code_generation": {"backend": "python"}}
         mock_kb.return_value = ("", None, {})
-        mock_repo_files.return_value = []  # no tests exist -> FAIL
+        mock_repo_files.return_value = []  # no tests exist -> WARN (no ADR)
 
         result = check_test_coverage(
             "TEST_COVERAGE", 1, "owner/repo",
@@ -439,7 +442,7 @@ class TestMessagesDoNotEmbedStatusGlyph:
             github_token_param="/test/token",
             query_kb_lambda_name="test-query-kb",
         )
-        assert result["status"] == "FAIL"
+        assert result["status"] == "WARN"
         assert not result["message"].lstrip().startswith(self._GLYPHS)
 
 
@@ -1107,14 +1110,18 @@ class TestLanguageDefaults:
         assert "**/*Tests.cs" in patterns
         assert _global_languages(kb) == [("csharp", None)]
 
-    def test_csharp_controller_missing_test_fails(self):
+    def test_csharp_controller_missing_test_warns_without_testing_adr(self):
         result, _, _ = _run_defaults(
             ["src/Ordering.API/Controllers/OrdersController.cs"],
             ["tests/Ordering.UnitTests/BasketControllerTests.cs"],
         )
-        assert result["status"] == "FAIL"
-        assert "1 source file(s) missing required tests" in result["message"]
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "1 source file(s) missing tests expected by C# default conventions"
+        )
         assert "OrdersController.cs" in result["details"][0]
+        assert "C# default conventions expect a test file" in result["details"][0]
+        assert "ADR" not in result["details"][0]
         assert "Add a C# test file that includes `OrdersController`" in result["details"][0]
         assert "Config source: language defaults (C#)" in result["details"][0]
 
@@ -1141,7 +1148,10 @@ class TestLanguageDefaults:
             ["cmd/api/main.go", "lambda/x/handler.py"],
             ["cmd/api/main_test.go"],
         )
-        assert result["status"] == "FAIL"
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "1 source file(s) missing tests expected by Python default conventions"
+        )
         assert len([d for d in result["details"] if "Missing test file" in d]) == 1
         assert "lambda/x/handler.py" in result["details"][0]
         assert "language defaults (Go, Python)" in result["details"][0]
@@ -1153,7 +1163,7 @@ class TestLanguageDefaults:
             ["lambda/api/handler.py"],
             ["cmd/api/main_test.go"],
         )
-        assert result["status"] == "FAIL"
+        assert result["status"] == "WARN"
 
     def test_unknown_convention_only_is_not_evaluated(self):
         result, kb, tree = _run_defaults(["src/main.rs"], ["tests/integration.rs"])
@@ -1181,7 +1191,7 @@ class TestLanguageDefaults:
 
     def test_unknown_convention_does_not_hide_failure(self):
         result, _, _ = _run_defaults(["src/main.rs", "lambda/x/handler.py"], [])
-        assert result["status"] == "FAIL"
+        assert result["status"] == "WARN"
         assert result["message"].endswith("(1 of 2 changed files evaluated)")
         assert result["details"][-1] == (
             "- `src/main.rs`: not evaluated (no test convention known for Rust)"
@@ -1193,7 +1203,7 @@ class TestLanguageDefaults:
             ["src/Api/OrdersController.cs"], [],
             raw_config={"code_generation": {"backend": "python"}},
         )
-        assert result["status"] == "FAIL"
+        assert result["status"] == "WARN"
         assert "OrdersController.cs" in result["details"][0]
 
     def test_classifier_config_exclusion_removes_entry_point(self):
@@ -1228,10 +1238,12 @@ class TestLanguageDefaults:
     def test_finding_message_does_not_overwrite_check_message(self):
         result, _, _ = _run_defaults(
             ["lambda/x/handler.py"], [], anchors={"lambda/x/handler.py": [3, 4]},
+            kb=("Handlers need tests.", "ADR-005", {}),
         )
         assert result["status"] == "FAIL"
-        assert result["message"].startswith("1 source file(s) missing required tests")
+        assert result["message"] == "1 source file(s) missing required tests (ADR-005 violation)"
         assert result["findings"][0]["line"] == 3
+        assert result["findings"][0]["severity"] == "error"
         assert result["findings"][0]["message"] == (
             "This file requires tests but none were found in the PR."
         )
@@ -1269,7 +1281,7 @@ class TestLanguageDefaults:
                 "TEST_COVERAGE", 7, "owner/repo", ["lambda/x/handler.py"],
                 github_token_param="/t", query_kb_lambda_name="qkb",
             )
-        assert result["status"] == "FAIL"
+        assert result["status"] == "WARN"
         assert "Could not query global testing standards: kb down" in caplog.text
 
 
@@ -1316,13 +1328,16 @@ class TestGlobalQueryText:
 
     def _query(self, **kwargs):
         response = {"Payload": MagicMock(read=MagicMock(return_value=json.dumps(
-            {"statusCode": 200, "body": json.dumps({"answer": "per ADR-12"})}
+            {"statusCode": 200, "body": json.dumps({
+                "answer": "per ADR-12",
+                "sources": ["ADR: ADR-012-testing-standards"],
+            })}
         ).encode()))}
         with patch.object(handler_module.lambda_client, "invoke", return_value=response) as inv:
             answer, adr, _ = handler_module.query_testing_standards(
                 "qkb", "owner/repo", scope="global", **kwargs,
             )
-        assert adr == "ADR-12"
+        assert adr == "ADR-012"
         return json.loads(inv.call_args.kwargs["Payload"])["query"]
 
     def test_language_query(self):
@@ -1341,3 +1356,205 @@ class TestGlobalQueryText:
 
     def test_no_language_keeps_lambda_query(self):
         assert self._query() == handler_module._LAMBDA_GLOBAL_QUERY
+
+
+# --- Testing ADR citation and "no standards" answers -----------------------
+
+testing_adr_from_sources = handler_module.testing_adr_from_sources
+is_no_standards_answer = handler_module.is_no_standards_answer
+
+_NO_INFO = (
+    "I don't have enough information in the knowledge base to answer this "
+    "question. Please ensure relevant documentation has been ingested."
+)
+
+
+def _kb_response(answer, sources=None, usage=None):
+    body = {"answer": answer, "sources": sources or []}
+    if usage:
+        body["usage"] = usage
+    return {"Payload": MagicMock(read=MagicMock(return_value=json.dumps(
+        {"statusCode": 200, "body": json.dumps(body)}
+    ).encode()))}
+
+
+class TestTestingAdrFromSources:
+
+    @pytest.mark.parametrize("sources,expected", [
+        (["ADR: ADR-005-testing-standards"], "ADR-005"),
+        (["ADR: ADR-006-python-testing-imports (Enterprise)"], "ADR-006"),
+        (["README.md - repo", "ADR: adr_013-lambda-test-import-structure"], "ADR-013"),
+        (["ADR: ADR-001-java-coding-standards", "ADR: ADR-016-csharp-test-discovery"], "ADR-016"),
+    ])
+    def test_testing_adr_cited(self, sources, expected):
+        assert testing_adr_from_sources(sources) == expected
+
+    @pytest.mark.parametrize("sources", [
+        ["ADR: ADR-001-java-coding-standards"],
+        ["ADR: ADR-001-java-coding-standards (Testing Workspace)"],
+        ["ADR - repo", "ADR: testing-standards", "Code map - repo"],
+        ["testing-guide.md - repo"],
+        [None, 3],
+        [],
+        None,
+        "ADR: ADR-005-testing-standards",
+    ])
+    def test_no_testing_adr(self, sources):
+        assert testing_adr_from_sources(sources) is None
+
+
+class TestNoStandardsAnswer:
+
+    @pytest.mark.parametrize("answer", [
+        _NO_INFO,
+        "There are no testing standards for owner/repo. The only repo ADR is ADR-001.",
+        "No repo-specific testing standards were found in the knowledge base.",
+        "The knowledge base does not contain testing standards for Java.",
+        "There is no testing documentation for this repository.",
+    ])
+    def test_detected(self, answer):
+        assert is_no_standards_answer(answer)
+
+    @pytest.mark.parametrize("answer", [
+        "",
+        None,
+        "Per ADR-005, tests live in lambda/tests/unit and use pytest.",
+        "Tests live in tests/. " + "x" * 400 + " there are no testing standards",
+    ])
+    def test_not_detected(self, answer):
+        assert not is_no_standards_answer(answer)
+
+
+class TestQueryTestingStandardsCitation:
+
+    def _query(self, response):
+        with patch.object(handler_module.lambda_client, "invoke", return_value=response):
+            return handler_module.query_testing_standards("qkb", "owner/repo", scope="local")
+
+    def test_adr_in_answer_prose_is_not_cited(self):
+        """Live regression: a coding-standards ADR named in the prose is
+        not the testing rule."""
+        answer, adr, _ = self._query(_kb_response(
+            "The only repo ADR is ADR-001, about coding standards.",
+            ["ADR: ADR-001-java-coding-standards"],
+        ))
+        assert adr is None
+        assert answer.startswith("The only repo ADR")
+
+    def test_testing_adr_source_is_cited(self):
+        _, adr, _ = self._query(_kb_response(
+            "Tests use pytest.", ["ADR: ADR-006-python-testing-imports"],
+        ))
+        assert adr == "ADR-006"
+
+    def test_no_information_answer_is_dropped_with_usage_kept(self, caplog):
+        usage = {"input_tokens": 3, "output_tokens": 2}
+        caplog.set_level("INFO")
+        result = self._query(_kb_response(
+            _NO_INFO, ["ADR: ADR-005-testing-standards"], usage,
+        ))
+        assert result == ("", None, usage)
+        assert "[test_coverage] No testing standards (local) in KB" in caplog.text
+
+
+def _run_with_kb_lambda(changed_files, responses, repo_tree=()):
+    """Run the check with the real query_testing_standards; ``responses``
+    maps a query-text fragment to the query-kb response it gets."""
+    def _invoke(FunctionName, Payload):
+        query = json.loads(Payload)["query"]
+        for fragment, response in responses.items():
+            if fragment in query:
+                return response
+        return _kb_response(_NO_INFO)
+
+    with patch.object(handler_module, "get_github_token", return_value="tok"), \
+         patch("shared.pr_metadata.fetch_pr_metadata", return_value=MagicMock(head_sha="abc")), \
+         patch.object(handler_module, "fetch_outcomeops_yaml", return_value=None), \
+         patch("shared.pr_check_scope.resolve_pr_check_workspace_scope", return_value=None), \
+         patch.object(handler_module, "fetch_repo_test_files", return_value=list(repo_tree)), \
+         patch.object(handler_module.lambda_client, "invoke", side_effect=_invoke):
+        return check_test_coverage(
+            "TEST_COVERAGE", 7, "owner/repo", changed_files,
+            github_token_param="/t", query_kb_lambda_name="qkb",
+        )
+
+
+class TestCodingAdrOnlyRepo:
+    """A repo whose only ADR is a coding-standards ADR: a missing test is a
+    WARN by language defaults, cites no ADR and quotes no refusal."""
+
+    def test_untested_java_entry_point_warns_without_adr(self):
+        result = _run_with_kb_lambda(
+            ["src/main/java/com/acme/OrderController.java"],
+            {
+                "specifically for the owner/repo": _kb_response(
+                    "There are no testing standards for owner/repo. The only repo "
+                    "ADR is ADR-001, about coding standards, not testing.",
+                    ["ADR: ADR-001-java-coding-standards"],
+                ),
+            },
+        )
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "1 source file(s) missing tests expected by Java default conventions"
+        )
+        joined = "\n".join(result["details"])
+        assert "ADR-001" not in result["message"] + joined
+        assert "violation" not in result["message"]
+        assert "Java default conventions expect a test file" in joined
+        assert "Config source: language defaults (Java)" in joined
+        assert "enough information" not in joined
+        assert "testing standards (" not in joined
+
+    def test_real_standards_answer_is_still_quoted(self):
+        result = _run_with_kb_lambda(
+            ["src/main/java/com/acme/OrderController.java"],
+            {
+                "testing standards for Java": _kb_response(
+                    "Use JUnit 5 under src/test/java.", ["README.md - repo"],
+                ),
+            },
+        )
+        assert result["status"] == "WARN"
+        assert "**Global testing standards (organization-wide ADRs):**" in result["details"]
+        assert "Use JUnit 5 under src/test/java." in result["details"]
+        assert not any("Local testing standards" in d for d in result["details"])
+
+    def test_testing_adr_source_makes_missing_test_fail(self):
+        result = _run_with_kb_lambda(
+            ["lambda/new-handler/handler.py"],
+            {
+                "global Lambda handler testing standards": _kb_response(
+                    "Every handler needs a unit test.",
+                    ["ADR: ADR-006-python-testing-imports"],
+                ),
+            },
+        )
+        assert result["status"] == "FAIL"
+        assert result["message"] == (
+            "1 source file(s) missing required tests (ADR-006 violation)"
+        )
+        assert "ADR-006 requires tests for new code" in result["details"][0]
+
+    def test_polyglot_warning_names_each_missing_language(self):
+        result, _, _ = _run_defaults(
+            ["cmd/api/main.go", "src/Api/OrdersController.cs", "lambda/x/handler.py"],
+            ["lambda/tests/unit/test_x.py"],
+        )
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "2 source file(s) missing tests expected by Go, C# default conventions"
+        )
+        assert all(f["severity"] == "warning" for f in result["findings"])
+
+    def test_explicit_config_without_adr_still_fails(self):
+        result, _, _ = _run_defaults(
+            ["src/lib/util.kt"], [],
+            raw_config={"testing": {
+                "source_patterns": ["src/**/*.kt"], "test_patterns": ["**/*Test.kt"],
+            }},
+        )
+        assert result["status"] == "FAIL"
+        assert result["message"] == (
+            "1 source file(s) missing required tests (testing standards violation)"
+        )

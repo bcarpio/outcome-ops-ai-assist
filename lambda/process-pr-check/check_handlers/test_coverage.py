@@ -17,7 +17,9 @@ Priority order for configuration:
    so a polyglot PR uses every language's conventions) must have a test found
    with its own language's conventions. Entry points in a language with no
    known convention are reported as not evaluated; when none can be
-   evaluated the check returns NOT_EVALUATED.
+   evaluated the check returns NOT_EVALUATED. A missing test under these
+   defaults is FAIL only when a retrieved testing ADR is cited; otherwise
+   it is WARN and names the language's default conventions.
 """
 
 import fnmatch
@@ -199,6 +201,52 @@ _LAMBDA_GLOBAL_QUERY = (
     "Where should test files be located according to organization-wide ADRs? "
     "What ADR defines our testing policy?"
 )
+
+# query-kb source strings for ADRs look like
+# "ADR: ADR-006-python-testing-imports" with an optional " (Workspace)"
+# suffix. Group 1 is the ADR id, group 2 the rest of the file stem.
+_ADR_SOURCE_RE = re.compile(r"^ADR:\s*(ADR[-_]?\d+)([^\s(]*)", re.IGNORECASE)
+
+# Answers in which the KB says it has no testing standards to give. Checked
+# against the start of the answer only: such answers lead with it.
+_NO_STANDARDS_PATTERNS = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"\b(?:don't|do not) have (?:enough|sufficient) information",
+        r"\bnot enough information\b",
+        r"\b(?:knowledge base|context|documentation|provided documents?) "
+        r"(?:does not|doesn't) (?:contain|include|define|specify|mention)",
+        r"\bno (?:[\w-]+ )?(?:testing|test) (?:standards|requirements|conventions|guidelines|policy)"
+        r" (?:are |were )?(?:found|documented|defined|available|exist)",
+        r"\bthere (?:are|is) no (?:[\w-]+ )?(?:testing|test) "
+        r"(?:standards|requirements|conventions|guidelines|policy|documentation)\b",
+    )
+]
+_NO_STANDARDS_PREFIX_CHARS = 300
+
+
+def testing_adr_from_sources(sources: Any) -> Optional[str]:
+    """ADR id of the first retrieved source that is a testing ADR, else None.
+
+    The id comes only from a source that is an ADR whose file name names
+    testing ("ADR: ADR-005-testing-standards"), never from the answer
+    prose: an answer that says "the only ADR is ADR-001, about coding
+    standards" must not make ADR-001 the cited testing rule.
+    """
+    if not isinstance(sources, list):
+        return None
+    for source in sources:
+        if not isinstance(source, str):
+            continue
+        match = _ADR_SOURCE_RE.match(source.strip())
+        if match and "test" in match.group(0).lower():
+            return match.group(1).upper().replace("_", "-")
+    return None
+
+
+def is_no_standards_answer(answer: str) -> bool:
+    """True when a KB answer says it has no testing standards to give."""
+    head = (answer or "")[:_NO_STANDARDS_PREFIX_CHARS]
+    return any(p.search(head) for p in _NO_STANDARDS_PATTERNS)
 
 
 def get_github_token(github_token_param: str) -> str:
@@ -457,11 +505,21 @@ def query_testing_standards(
         # query-kb passes through usage from ask-claude with snake_case keys
         usage = body.get("usage", {})
 
-        # Try to extract ADR reference from the answer
-        adr_match = re.search(r'\b(ADR[-_]?\d+)\b', answer, re.IGNORECASE)
-        adr_reference = adr_match.group(1).upper().replace("_", "-") if adr_match else None
+        # An answer saying the KB has no testing standards is not a
+        # standard: neither quote it nor cite any ADR it retrieved.
+        if is_no_standards_answer(answer):
+            logger.info(
+                f"[test_coverage] No testing standards ({scope}) in KB: {answer[:200]}"
+            )
+            return "", None, usage
 
-        logger.info(f"Testing standards ({scope}) from KB (ADR: {adr_reference}): {answer[:200]}...")
+        # Cite an ADR only when a retrieved source is a testing ADR.
+        adr_reference = testing_adr_from_sources(body.get("sources"))
+
+        logger.info(
+            f"[test_coverage] Testing standards ({scope}) from KB "
+            f"(ADR: {adr_reference}): {answer[:200]}..."
+        )
         return answer, adr_reference, usage
 
     except Exception as e:
@@ -894,14 +952,14 @@ def check_test_coverage(
     # readily available). Used below to emit one line-anchored Finding per
     # file via the caller-supplied ``anchors`` map (shared.pr_findings).
     missing_test_files: List[Tuple[str, Optional[str]]] = []
+    # Languages of default-path files missing a test, in first-seen order.
+    missing_default_languages: List[str] = []
 
     if testing_config is None:
         # Per-file language defaults: each entry point is matched only
-        # against test files of its own language's conventions.
-        if adr_reference:
-            adr_msg = f"{adr_reference} requires tests for new code"
-        else:
-            adr_msg = "Project testing standards require tests for new code"
+        # against test files of its own language's conventions. Without a
+        # testing ADR the requirement is only the language's default
+        # convention, so a missing test is advisory (WARN below).
         for cf in default_targets:
             lang_patterns = BACKEND_DEFAULTS[cf.language]["test_patterns"]
             source_name = extract_name(cf.path, cf.language)
@@ -913,6 +971,15 @@ def check_test_coverage(
             )
             if not has_test:
                 missing_test_files.append((cf.path, None))
+                if cf.language not in missing_default_languages:
+                    missing_default_languages.append(cf.language)
+                if adr_reference:
+                    adr_msg = f"{adr_reference} requires tests for new code"
+                else:
+                    adr_msg = (
+                        f"{display_language(cf.language)} default conventions "
+                        "expect a test file"
+                    )
                 suggestions.append(
                     f"**{cf.path}**: Missing test file\n"
                     f"  - {adr_msg}\n"
@@ -1013,9 +1080,22 @@ def check_test_coverage(
         status = "PASS"
         details = suggestions.copy()
     else:
-        status = "FAIL"
-        violation_ref = f"({adr_reference} violation)" if adr_reference else "(testing standards violation)"
-        message = f"{len(suggestions)} source file(s) missing required tests {violation_ref}"
+        if testing_config is None and not adr_reference:
+            # No testing ADR backs the requirement: only the language
+            # defaults expect a test, so this is advisory and cites no ADR.
+            # The count is code-computed (ADR-032).
+            status = "WARN"
+            default_names = ", ".join(
+                display_language(lang) for lang in missing_default_languages
+            )
+            message = (
+                f"{len(suggestions)} source file(s) missing tests expected by "
+                f"{default_names} default conventions"
+            )
+        else:
+            status = "FAIL"
+            violation_ref = f"({adr_reference} violation)" if adr_reference else "(testing standards violation)"
+            message = f"{len(suggestions)} source file(s) missing required tests {violation_ref}"
 
         # Build details with suggestions and standards context
         details = suggestions.copy()
