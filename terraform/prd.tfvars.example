@@ -695,6 +695,8 @@ audit_stream_export_enabled = true
 
 # --- Bedrock fairness ---
 # pr_check_max_concurrency  = 40
+# Max changed files one PR check reads (ADR compliance, duplication); the rest are listed as not evaluated.
+# pr_check_max_files_per_check = 25
 # chat_reserved_concurrency = 200
 
 # --- Ingestion throughput ---

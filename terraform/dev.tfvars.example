@@ -497,6 +497,12 @@ github_usernames_to_tag = "yourusername"
 # trigger.
 # ci_invoker_role_arns = ["arn:aws:iam::<ACCOUNT_ID>:role/github-actions-role"]
 
+# Bedrock fairness / cost for PR checks.
+# pr_check_max_concurrency = 20
+# Max changed files one PR check reads (ADR compliance, duplication); the rest
+# are listed as not evaluated in the check result. Bounds model cost per PR.
+# pr_check_max_files_per_check = 25
+
 # Git author on commits the platform makes in your repos (code generation,
 # test fixes). Defaults to "OutcomeOps Bot" <bot@outcomeops.ai>.
 # codegen_git_author_name  = "OutcomeOps Bot"
