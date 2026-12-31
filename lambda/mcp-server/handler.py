@@ -249,7 +249,8 @@ MCP_TOOLS = [
                     "type": "string",
                     "description": (
                         "Optional workspace ID to scope the search. "
-                        "If omitted, searches all workspaces the user has access to."
+                        "If omitted, searches the user's workspaces, workspaces shared "
+                        "with them, and every global workspace."
                     ),
                 },
                 "top_k": {
@@ -1260,6 +1261,67 @@ def get_user_workspace_ids(email):
         return []
 
 
+def list_global_workspace_ids() -> List[str]:
+    """Every ``is_global=true`` workspace id, from the sparse GSI_is_global
+    index (the same lookup chat uses). Cached per instance for the ws_cache
+    TTL. Raises ClientError; callers decide how to fail.
+    """
+    from shared import ws_cache  # local import: shared layer
+
+    table = _get_dynamodb().Table(DYNAMODB_TABLE)
+
+    def _compute() -> List[str]:
+        out: List[str] = []
+        query_kwargs = {
+            "IndexName": "GSI_is_global",
+            "KeyConditionExpression": "is_global_flag = :ig",
+            "ExpressionAttributeValues": {":ig": "1"},
+        }
+        while True:
+            response = table.query(**query_kwargs)
+            for item in response.get("Items", []) or []:
+                pk = item.get("PK", "")
+                if isinstance(pk, str) and pk.startswith("WS#"):
+                    out.append(pk[len("WS#"):])
+            if "LastEvaluatedKey" not in response:
+                break
+            query_kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+        return out
+
+    return ws_cache.get_or_compute(
+        (DYNAMODB_TABLE, "global_workspace_ids"),
+        _compute,
+    )
+
+
+def get_search_workspace_ids(email) -> List[str]:
+    """Default search scope for the MCP search tools: the caller's own and
+    shared workspaces plus every global workspace (ADR-037: globals are
+    readable by any authenticated caller, so their standards apply to every
+    search without a per-workspace grant).
+
+    Membership checks keep using ``get_user_workspace_ids``; this is only the
+    scope a search runs over when the caller names no workspace. If the
+    global lookup fails, the search falls back to the caller's own scope.
+    """
+    ids = list(get_user_workspace_ids(email))
+    try:
+        global_ids = list_global_workspace_ids()
+    except ClientError as e:
+        logger.error(
+            f"[search_scope] Error listing global workspaces for {email}; "
+            f"falling back to own and shared scope: {e}",
+            exc_info=True,
+        )
+        global_ids = []
+    seen = set(ids)
+    for ws_id in global_ids:
+        if ws_id not in seen:
+            ids.append(ws_id)
+            seen.add(ws_id)
+    return ids
+
+
 # ============================================================================
 # MCP Proxy/Fanout - Server Discovery and Tool Proxying
 # ============================================================================
@@ -1553,17 +1615,31 @@ def _mcp_initialize_session(url, headers):
 # ============================================================================
 
 
+def _resolve_search_scope(workspace_id, email):
+    """Return ``(workspace_ids, deny)`` for an MCP search tool.
+
+    An explicit ``workspace_id`` is allowed only if the caller can read it
+    (member, shared, or global), the same gate the symbol-graph tools use.
+    With no ``workspace_id`` the search runs over the caller's own and
+    shared workspaces plus every global workspace (ADR-037).
+    """
+    if workspace_id:
+        deny = _check_symbol_graph_workspace_access(workspace_id, email)
+        if deny is not None:
+            return [], deny
+        return [workspace_id], None
+    return get_search_workspace_ids(email), None
+
+
 def handle_query_knowledge_base(params, email):
     """Handle query_knowledge_base tool call."""
     query = params.get("query", "")
     if not query:
         return {"error": "query is required"}
 
-    workspace_id = params.get("workspace_id")
-    if workspace_id:
-        workspace_ids = [workspace_id]
-    else:
-        workspace_ids = get_user_workspace_ids(email)
+    workspace_ids, deny = _resolve_search_scope(params.get("workspace_id"), email)
+    if deny is not None:
+        return deny
 
     top_k = _bounded_int(params.get("top_k"), DEFAULT_TOP_K, 1, MAX_TOP_K)
     max_tokens = _bounded_int(
@@ -1593,17 +1669,11 @@ def handle_search_hybrid(params, email):
     if not query:
         return {"error": "query is required"}
 
-    workspace_id = params.get("workspace_id")
-    if workspace_id:
-        # Explicit scope -> enforce the same per-workspace access gate the
-        # symbol-graph tools use, so the fused graph facts cannot leak across
-        # a workspace the caller may not read.
-        deny = _check_symbol_graph_workspace_access(workspace_id, email)
-        if deny is not None:
-            return deny
-        workspace_ids = [workspace_id]
-    else:
-        workspace_ids = get_user_workspace_ids(email)
+    # Explicit scope is access-checked so the fused graph facts cannot leak
+    # across a workspace the caller may not read.
+    workspace_ids, deny = _resolve_search_scope(params.get("workspace_id"), email)
+    if deny is not None:
+        return deny
 
     top_k = _bounded_int(params.get("top_k"), DEFAULT_TOP_K, 1, MAX_TOP_K)
     max_tokens = _bounded_int(
@@ -1839,23 +1909,7 @@ def handle_get_coding_standards(params, email):
         return {"error": "topic is required"}
 
     query = f"What are our standards and best practices for {topic}?"
-    workspace_id = params.get("workspace_id")
-
-    if workspace_id:
-        workspace_ids = [workspace_id]
-    else:
-        workspace_ids = get_user_workspace_ids(email)
-
-    top_k = _bounded_int(params.get("top_k"), DEFAULT_TOP_K, 1, MAX_TOP_K)
-    max_tokens = _bounded_int(
-        params.get("max_tokens"), DEFAULT_MAX_TOKENS, 1, MAX_MAX_TOKENS
-    )
-    min_score = _bounded_float(params.get("min_score"), DEFAULT_MIN_SCORE, 0.0, 1.0)
-
-    results = search_knowledge_base(
-        query, workspace_ids=workspace_ids, top_k=top_k, min_score=min_score
-    )
-    return {"text": format_results(results, query=query, max_tokens=max_tokens)}
+    return handle_query_knowledge_base({**params, "query": query}, email)
 
 
 # ============================================================================

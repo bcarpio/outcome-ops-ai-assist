@@ -366,5 +366,14 @@ Version History:
   shared with the repo's workspace). `ARCHITECTURAL_DUPLICATION` no
   longer scans every workspace. Repo-to-workspace lookup is
   provider-aware (GitHub, GitLab, Azure DevOps).
+- v1.3 (2026-12-30): The MCP search tools (`query_knowledge_base`,
+  `get_coding_standards`, `search_hybrid`) include every `is_global`
+  workspace in their default scope, read from the sparse
+  `GSI_is_global` index chat uses. Before, a search with no
+  `workspace_id` covered only the caller's own and shared workspaces.
+  An explicit `workspace_id` on `query_knowledge_base` and
+  `get_coding_standards` now gets the same access gate as the other
+  tools (member, shared, or global); before, those two searched it
+  without checking.
 
 <!-- Confluence sync -->
