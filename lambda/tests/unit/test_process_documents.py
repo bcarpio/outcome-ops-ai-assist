@@ -15,7 +15,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 # Check for optional document-processing packages
-_has_pypdf2 = importlib.util.find_spec("PyPDF2") is not None
+_has_pypdf = importlib.util.find_spec("pypdf") is not None
 _has_docx = importlib.util.find_spec("docx") is not None
 _has_openpyxl = importlib.util.find_spec("openpyxl") is not None
 _has_pptx = importlib.util.find_spec("pptx") is not None
@@ -95,7 +95,7 @@ extract_text_from_plain = handler_module.extract_text_from_plain
 extract_text_from_json = handler_module.extract_text_from_json
 extract_text_from_yaml = handler_module.extract_text_from_yaml
 extract_text_from_pdf = handler_module.extract_text_from_pdf
-extract_text_from_pdf_pypdf2 = handler_module.extract_text_from_pdf_pypdf2
+extract_text_from_pdf_pypdf = handler_module.extract_text_from_pdf_pypdf
 extract_text_from_pdf_textract = handler_module.extract_text_from_pdf_textract
 extract_text_from_docx = handler_module.extract_text_from_docx
 extract_text_from_xlsx = handler_module.extract_text_from_xlsx
@@ -450,16 +450,16 @@ class TestExtractTextFromCsv:
 
 
 # ============================================================================
-# Text Extraction - PDF (PyPDF2)
+# Text Extraction - PDF (pypdf)
 # ============================================================================
 
 
-@pytest.mark.skipif(not _has_pypdf2, reason="PyPDF2 not installed")
-class TestExtractTextFromPdfPyPdf2:
-    """Test PDF text extraction with PyPDF2."""
+@pytest.mark.skipif(not _has_pypdf, reason="pypdf not installed")
+class TestExtractTextFromPdfPypdf:
+    """Test PDF text extraction with pypdf."""
 
-    @patch("PyPDF2.PdfReader")
-    def test_extract_pdf_pypdf2_success(self, mock_reader_cls):
+    @patch("pypdf.PdfReader")
+    def test_extract_pdf_pypdf_success(self, mock_reader_cls):
         """Test successful PDF text extraction."""
         mock_page1 = MagicMock()
         mock_page1.extract_text.return_value = "Page 1 text"
@@ -469,12 +469,12 @@ class TestExtractTextFromPdfPyPdf2:
         mock_reader.pages = [mock_page1, mock_page2]
         mock_reader_cls.return_value = mock_reader
 
-        result = extract_text_from_pdf_pypdf2(b"fake pdf content")
+        result = extract_text_from_pdf_pypdf(b"fake pdf content")
         assert "Page 1 text" in result
         assert "Page 2 text" in result
 
-    @patch("PyPDF2.PdfReader")
-    def test_extract_pdf_pypdf2_empty_pages(self, mock_reader_cls):
+    @patch("pypdf.PdfReader")
+    def test_extract_pdf_pypdf_empty_pages(self, mock_reader_cls):
         """Test PDF with pages that return no text."""
         mock_page = MagicMock()
         mock_page.extract_text.return_value = ""
@@ -482,15 +482,85 @@ class TestExtractTextFromPdfPyPdf2:
         mock_reader.pages = [mock_page]
         mock_reader_cls.return_value = mock_reader
 
-        result = extract_text_from_pdf_pypdf2(b"fake pdf content")
+        result = extract_text_from_pdf_pypdf(b"fake pdf content")
         assert result == ""
 
-    @patch("PyPDF2.PdfReader")
-    def test_extract_pdf_pypdf2_exception(self, mock_reader_cls):
-        """Test PyPDF2 extraction returns empty on exception."""
+    @patch("pypdf.PdfReader")
+    def test_extract_pdf_pypdf_exception(self, mock_reader_cls):
+        """Test pypdf extraction returns empty on exception."""
         mock_reader_cls.side_effect = Exception("Cannot parse PDF")
-        result = extract_text_from_pdf_pypdf2(b"bad content")
+        result = extract_text_from_pdf_pypdf(b"bad content")
         assert result == ""
+
+
+def _build_pdf(page_texts):
+    """Build a real PDF in memory with pypdf: one page per entry.
+
+    A ``None`` entry is a blank page; a string is drawn with Helvetica so
+    pypdf's own text extraction can read it back.
+    """
+    from pypdf import PdfWriter
+    from pypdf.generic import (
+        DecodedStreamObject,
+        DictionaryObject,
+        NameObject,
+    )
+
+    writer = PdfWriter()
+    for text in page_texts:
+        page = writer.add_blank_page(width=612, height=792)
+        if text is None:
+            continue
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({
+                NameObject("/F1"): writer._add_object(font),
+            }),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+@pytest.mark.skipif(not _has_pypdf, reason="pypdf not installed")
+class TestExtractTextFromPdfRealPypdf:
+    """End-to-end extraction against real PDFs built with pypdf (no mocks)."""
+
+    def test_real_text_pdf_round_trips(self):
+        content = _build_pdf(["Hello from pypdf", "Second page text"])
+        result = extract_text_from_pdf_pypdf(content)
+        assert "Hello from pypdf" in result
+        assert "Second page text" in result
+
+    def test_real_blank_pdf_yields_empty_text(self):
+        content = _build_pdf([None])
+        assert extract_text_from_pdf_pypdf(content) == ""
+
+    def test_real_dense_pdf_through_extract_text_from_pdf(self):
+        """A dense text page passes the density heuristic without Textract."""
+        line = "Lorem ipsum dolor sit amet consectetur adipiscing elit " * 5
+        content = _build_pdf([line])
+        with patch.object(handler_module, "extract_text_from_pdf_textract") as mock_tx:
+            result = extract_text_from_pdf(content, "bucket", "key.pdf")
+        mock_tx.assert_not_called()
+        assert "Lorem ipsum" in result
+
+    def test_real_blank_pdf_falls_back_to_textract(self):
+        """A blank page is below the density threshold, so Textract runs."""
+        content = _build_pdf([None, None])
+        with patch.object(
+            handler_module, "extract_text_from_pdf_textract", return_value="OCR text"
+        ) as mock_tx:
+            result = extract_text_from_pdf(content, "bucket", "scan.pdf")
+        mock_tx.assert_called_once_with("bucket", "scan.pdf")
+        assert result == "OCR text"
 
 
 # ============================================================================
@@ -618,20 +688,20 @@ class TestExtractTextFromPdfTextract:
 
 
 # ============================================================================
-# Text Extraction - PDF (Combined: PyPDF2 + Textract Fallback)
+# Text Extraction - PDF (Combined: pypdf + Textract Fallback)
 # ============================================================================
 
 
-@pytest.mark.skipif(not _has_pypdf2, reason="PyPDF2 not installed")
+@pytest.mark.skipif(not _has_pypdf, reason="pypdf not installed")
 class TestExtractTextFromPdf:
     """Test combined PDF extraction with OCR fallback."""
 
-    @patch("PyPDF2.PdfReader")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
-    def test_extract_pdf_sufficient_text(self, mock_pypdf2, mock_reader_cls):
-        """Test PyPDF2 extraction is used when sufficient text is available."""
+    @patch("pypdf.PdfReader")
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
+    def test_extract_pdf_sufficient_text(self, mock_pypdf, mock_reader_cls):
+        """Test pypdf extraction is used when sufficient text is available."""
         # 1000 chars from 1 page = 1000 chars/page, well above 200 threshold
-        mock_pypdf2.return_value = "x" * 1000
+        mock_pypdf.return_value = "x" * 1000
 
         mock_reader = MagicMock()
         mock_reader.pages = [MagicMock()]  # 1 page
@@ -640,14 +710,14 @@ class TestExtractTextFromPdf:
         result = extract_text_from_pdf(b"pdf content", "bucket", "key.pdf")
         assert len(result) == 1000
 
-    @patch("PyPDF2.PdfReader")
+    @patch("pypdf.PdfReader")
     @patch.object(handler_module, "extract_text_from_pdf_textract")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
     def test_extract_pdf_falls_back_to_textract(
-        self, mock_pypdf2, mock_textract, mock_reader_cls
+        self, mock_pypdf, mock_textract, mock_reader_cls
     ):
-        """Test fallback to Textract when PyPDF2 extraction is insufficient."""
-        mock_pypdf2.return_value = "x" * 20  # Only 20 chars - insufficient
+        """Test fallback to Textract when pypdf extraction is insufficient."""
+        mock_pypdf.return_value = "x" * 20  # Only 20 chars - insufficient
         mock_textract.return_value = "OCR text " * 100
 
         mock_reader = MagicMock()
@@ -660,15 +730,15 @@ class TestExtractTextFromPdf:
         assert "OCR text" in result
         mock_textract.assert_called_once_with("bucket", "key.pdf")
 
-    @patch("PyPDF2.PdfReader")
+    @patch("pypdf.PdfReader")
     @patch.object(handler_module, "extract_text_from_pdf_textract")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
     def test_extract_pdf_low_density_triggers_textract(
-        self, mock_pypdf2, mock_textract, mock_reader_cls
+        self, mock_pypdf, mock_textract, mock_reader_cls
     ):
         """Test low chars-per-page density triggers Textract fallback."""
         # 300 chars across 10 pages = 30 chars/page (below 200 threshold)
-        mock_pypdf2.return_value = "x" * 300
+        mock_pypdf.return_value = "x" * 300
         mock_textract.return_value = "Full OCR content " * 200
 
         mock_reader = MagicMock()
@@ -681,11 +751,11 @@ class TestExtractTextFromPdf:
         mock_textract.assert_called_once()
         assert "Full OCR content" in result
 
-    @patch("PyPDF2.PdfReader")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
-    def test_extract_pdf_no_s3_location_no_textract(self, mock_pypdf2, mock_reader_cls):
+    @patch("pypdf.PdfReader")
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
+    def test_extract_pdf_no_s3_location_no_textract(self, mock_pypdf, mock_reader_cls):
         """Test no Textract fallback when S3 location is not provided."""
-        mock_pypdf2.return_value = ""
+        mock_pypdf.return_value = ""
 
         mock_reader = MagicMock()
         mock_reader.pages = [MagicMock()]
@@ -694,14 +764,14 @@ class TestExtractTextFromPdf:
         result = extract_text_from_pdf(b"pdf content")
         assert result == ""
 
-    @patch("PyPDF2.PdfReader")
+    @patch("pypdf.PdfReader")
     @patch.object(handler_module, "extract_text_from_pdf_textract")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
-    def test_extract_pdf_textract_less_than_pypdf2(
-        self, mock_pypdf2, mock_textract, mock_reader_cls
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
+    def test_extract_pdf_textract_less_than_pypdf(
+        self, mock_pypdf, mock_textract, mock_reader_cls
     ):
-        """Test PyPDF2 result is preferred when Textract returns less."""
-        mock_pypdf2.return_value = "x" * 40  # Some text, but below 50 threshold
+        """Test pypdf result is preferred when Textract returns less."""
+        mock_pypdf.return_value = "x" * 40  # Some text, but below 50 threshold
         mock_textract.return_value = "y" * 10  # Textract returned even less
 
         mock_reader = MagicMock()
@@ -711,22 +781,22 @@ class TestExtractTextFromPdf:
         result = extract_text_from_pdf(
             b"pdf content", "bucket", "key.pdf"
         )
-        # PyPDF2 result should be returned (40 > 10)
+        # pypdf result should be returned (40 > 10)
         assert result == "x" * 40
 
-    @patch("PyPDF2.PdfReader")
+    @patch("pypdf.PdfReader")
     @patch.object(handler_module, "extract_text_from_pdf_textract")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
     def test_force_textract_bypasses_density_heuristic(
-        self, mock_pypdf2, mock_textract, mock_reader_cls,
+        self, mock_pypdf, mock_textract, mock_reader_cls,
     ):
-        # PyPDF2 pulls 12,799 chars from 8 pages = 1600/page -- WELL above the
+        # pypdf pulls 12,799 chars from 8 pages = 1600/page -- WELL above the
         # 200 chars/page "sufficient" bar. The current logic would return
-        # PyPDF2 and never Textract. force_textract=True skips the density
+        # pypdf and never Textract. force_textract=True skips the density
         # check so the visual content (tables, diagrams, signatures) gets
         # captured too. Mirrors the SDS_VT_Industries proposal that first
         # surfaced this on live-verify 2026-07-08.
-        mock_pypdf2.return_value = "x" * 12799
+        mock_pypdf.return_value = "x" * 12799
         mock_textract.return_value = "Tables + diagrams + signatures + body text " * 500
         mock_reader = MagicMock()
         mock_reader.pages = [MagicMock()] * 8
@@ -738,15 +808,15 @@ class TestExtractTextFromPdf:
         mock_textract.assert_called_once_with("bucket", "key.pdf")
         assert "Tables + diagrams" in result
 
-    @patch("PyPDF2.PdfReader")
+    @patch("pypdf.PdfReader")
     @patch.object(handler_module, "extract_text_from_pdf_textract")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
-    def test_force_textract_falls_back_to_pypdf2_on_textract_failure(
-        self, mock_pypdf2, mock_textract, mock_reader_cls,
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
+    def test_force_textract_falls_back_to_pypdf_on_textract_failure(
+        self, mock_pypdf, mock_textract, mock_reader_cls,
     ):
-        # If forced Textract fails or returns less than PyPDF2, keep PyPDF2 so
+        # If forced Textract fails or returns less than pypdf, keep pypdf so
         # we're never worse than the previous behavior.
-        mock_pypdf2.return_value = "PyPDF2 body text " * 200  # ~3400 chars
+        mock_pypdf.return_value = "pypdf body text " * 200  # ~3400 chars
         mock_textract.return_value = ""
         mock_reader = MagicMock()
         mock_reader.pages = [MagicMock()] * 2
@@ -755,17 +825,17 @@ class TestExtractTextFromPdf:
         result = extract_text_from_pdf(
             b"pdf content", "bucket", "key.pdf", force_textract=True,
         )
-        assert "PyPDF2 body text" in result
+        assert "pypdf body text" in result
 
-    @patch("PyPDF2.PdfReader")
+    @patch("pypdf.PdfReader")
     @patch.object(handler_module, "extract_text_from_pdf_textract")
-    @patch.object(handler_module, "extract_text_from_pdf_pypdf2")
+    @patch.object(handler_module, "extract_text_from_pdf_pypdf")
     def test_force_textract_without_s3_falls_through(
-        self, mock_pypdf2, mock_textract, mock_reader_cls,
+        self, mock_pypdf, mock_textract, mock_reader_cls,
     ):
         # No S3 location + force_textract=True -> Textract can't run;
-        # fall through to the heuristic path (PyPDF2 result or empty).
-        mock_pypdf2.return_value = "x" * 12799
+        # fall through to the heuristic path (pypdf result or empty).
+        mock_pypdf.return_value = "x" * 12799
         mock_reader = MagicMock()
         mock_reader.pages = [MagicMock()] * 8
         mock_reader_cls.return_value = mock_reader
