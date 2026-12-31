@@ -1053,14 +1053,14 @@ def parse_changed_files(
 
         if is_evaluable(cf):
             checks_to_run.add(CheckType.ADR_COMPLIANCE)
-            logger.debug(f"ADR_COMPLIANCE triggered by: {filepath}")
+            logger.debug(f"[analyze-pr] ADR_COMPLIANCE triggered by: {filepath}")
 
         if cf.kind in (KIND_SOURCE, KIND_IAC):
             checks_to_run.add(CheckType.README_FRESHNESS)
 
         if is_entry_point(cf):
             checks_to_run.add(CheckType.TEST_COVERAGE)
-            logger.debug(f"TEST_COVERAGE triggered by: {filepath}")
+            logger.debug(f"[analyze-pr] TEST_COVERAGE triggered by: {filepath}")
 
         # Breaking Changes: any modified/removed source or IaC file. Plane-1
         # (ADR-054/ADR-055) resolves cross-module consumers via the symbol
@@ -1068,11 +1068,11 @@ def parse_changed_files(
         # point. Added files have no prior consumers to break.
         if is_code and status in ("modified", "removed"):
             checks_to_run.add(CheckType.BREAKING_CHANGES)
-            logger.debug(f"BREAKING_CHANGES triggered by: {filepath}")
+            logger.debug(f"[analyze-pr] BREAKING_CHANGES triggered by: {filepath}")
 
         if is_entry_point(cf) and status in ("added", "modified"):
             checks_to_run.add(CheckType.ARCHITECTURAL_DUPLICATION)
-            logger.debug(f"ARCHITECTURAL_DUPLICATION triggered by: {filepath}")
+            logger.debug(f"[analyze-pr] ARCHITECTURAL_DUPLICATION triggered by: {filepath}")
 
         # License Compliance: All source code files
         # Skip generated files and dependencies

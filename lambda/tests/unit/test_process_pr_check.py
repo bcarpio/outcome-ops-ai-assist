@@ -2440,7 +2440,7 @@ class TestTestCoverageADO:
                 ado_org="o", ado_project="p", ado_repo="r",
             )
         # No changed files means nothing to read: NOT_EVALUATED (ADR-064).
-        assert result["status"] in ("PASS", "WARN", "FAIL", "NOT_EVALUATED")
+        assert result["status"] == "NOT_EVALUATED"
 
 
 class TestGitLabCheckJob:

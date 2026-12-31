@@ -783,11 +783,11 @@ def check_test_coverage(
                 global_answers.append((query_language, answer))
             global_adr_reference = global_adr_reference or adr_ref
             logger.info(
-                f"Retrieved global testing standards from ADRs "
+                f"[test_coverage] Retrieved global testing standards from ADRs "
                 f"({display_language(query_language) if query_language else 'all languages'})"
             )
         except Exception as e:
-            logger.warning(f"Could not query global testing standards: {e}")
+            logger.warning(f"[test_coverage] Could not query global testing standards: {e}")
 
     # Use local ADR reference if available, fall back to global
     adr_reference = local_adr_reference or global_adr_reference
