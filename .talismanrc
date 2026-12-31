@@ -34,7 +34,7 @@ fileignoreconfig:
   # AWS's published documentation example access key pair in the PII
   # redaction test plan.
   - filename: docs/pii-redaction-verification.md
-    checksum: b12c460f9b31e88335a6819789fa4610c2328ad60e1f39cf61b8cfdad3ad1bee
+    checksum: 5e482ca819191e12424709d60bdf498bbb0896345dde5367d300030c1f24f574
   # Placeholder RSA key whose body is the literal string "fake".
   - filename: lambda/tests/unit/test_github_app.py
     checksum: 12113449f62a38effcdd8fcee1ee0c5b0a8255fd5eacfccb6b550f8a162587e8
