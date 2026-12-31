@@ -39,7 +39,6 @@ from shared.audit import ADVANCED_PRICING, BASIC_PRICING
 from shared.audit_writer import ACTION_PR_ANALYZED, log_admin_action
 from shared import dual_write
 from shared.source_files import (
-    KIND_DOCS,
     KIND_IAC,
     KIND_SOURCE,
     ClassifierConfig,
@@ -1006,7 +1005,8 @@ def parse_changed_files(
     ``.outcomeops.yaml``, triggers checks for every language it changes:
 
     - ADR_COMPLIANCE: any source or infrastructure file.
-    - README_FRESHNESS: any source, infrastructure or docs file.
+    - README_FRESHNESS: any source or infrastructure file. A docs-only change
+      has nothing new to document, so it does not trigger the check.
     - TEST_COVERAGE: any source entry point (handler, controller, main).
     - BREAKING_CHANGES: a modified or removed source or infrastructure file
       (tests are excluded by kind; an added file has no prior consumers).
@@ -1055,7 +1055,7 @@ def parse_changed_files(
             checks_to_run.add(CheckType.ADR_COMPLIANCE)
             logger.debug(f"ADR_COMPLIANCE triggered by: {filepath}")
 
-        if cf.kind in (KIND_SOURCE, KIND_IAC, KIND_DOCS):
+        if cf.kind in (KIND_SOURCE, KIND_IAC):
             checks_to_run.add(CheckType.README_FRESHNESS)
 
         if is_entry_point(cf):

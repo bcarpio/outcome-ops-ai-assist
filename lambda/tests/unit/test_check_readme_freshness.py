@@ -679,9 +679,16 @@ class TestCheckReadmeFreshness:
     def test_configured_infra_dir(self, source):
         source._files = {
             ".outcomeops.yaml": b"infrastructure:\n  tool: cdk\n  directory: infra\n"}
+        # infra/app.ts counts through the configured directory; terraform/legacy.tf
+        # is Terraform the classifier recognizes anywhere (ADR-064).
         result = _run(["infra/app.ts", "terraform/legacy.tf"])
         assert result["status"] == "WARN"
-        assert any("Infrastructure files changed (1 file(s))" in d for d in result["details"])
+        assert any("Infrastructure files changed (2 file(s))" in d for d in result["details"])
+
+    def test_helm_chart_counts_as_infrastructure(self, source):
+        result = _run(["charts/api/Chart.yaml", "charts/api/templates/deployment.yaml"])
+        assert result["status"] == "WARN"
+        assert any("Infrastructure files changed (2 file(s))" in d for d in result["details"])
 
     @patch('readme_freshness_handler.analyze_readme_with_claude')
     def test_claude_path_gets_only_new_handlers(self, mock_analyze, source):

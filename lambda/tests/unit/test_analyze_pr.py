@@ -700,8 +700,8 @@ class TestParseChangedFiles:
         # Act
         result = parse_changed_files(files)
 
-        # Assert
-        assert CheckType.README_FRESHNESS.value in result["checks_to_run"]
+        # Assert: a docs-only change has nothing new to document (ADR-064)
+        assert CheckType.README_FRESHNESS.value not in result["checks_to_run"]
 
     def test_parse_changed_files_no_checks(self):
         """Test parsing files that don't trigger checks."""
@@ -961,7 +961,7 @@ class TestParseChangedFilesClassifier:
         ("infra/main.tf", {_ADR, _README, _BREAK}),
         ("charts/app/templates/deployment.yaml", {_ADR, _README, _BREAK}),
         # Docs-only and test-only
-        ("docs/guide.md", {_README, _LIC}),
+        ("docs/guide.md", {_LIC}),
         ("tests/test_orders.py", {_LIC}),
     ])
     def test_exact_checks_per_file_kind(self, path, expected):

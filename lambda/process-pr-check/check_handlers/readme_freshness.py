@@ -491,7 +491,7 @@ def check_readme_freshness(
     ``NOT_EVALUATED`` ("diff unavailable"); a failure while fetching the
     diff or calling the model stays a WARN ("could not verify adequacy").
     """
-    from shared.source_files import ClassifierConfig, classify_files, is_entry_point
+    from shared.source_files import KIND_IAC, ClassifierConfig, classify_files, is_entry_point
 
     if provider not in ("github", "azure_devops", "gitlab"):
         raise NotImplementedError(
@@ -506,7 +506,12 @@ def check_readme_freshness(
     usage_tracker = UsageTracker()
 
     cfg = ClassifierConfig.from_dict(classifier_config)
-    entry_points = [cf for cf in classify_files(changed_files, cfg) if is_entry_point(cf)]
+    classified = classify_files(changed_files, cfg)
+    entry_points = [cf for cf in classified if is_entry_point(cf)]
+    # IaC the classifier recognizes anywhere in the tree (Helm, Kubernetes,
+    # CloudFormation, Terraform outside the infrastructure directory) is an
+    # infrastructure change too (ADR-064), not only files under infra_dir.
+    classified_iac = {cf.path for cf in classified if cf.kind == KIND_IAC}
     handler_files = [cf.path for cf in entry_points]
     newness_known = new_files is not None
     if newness_known:
@@ -539,6 +544,7 @@ def check_readme_freshness(
     infra_files = [
         f for f in changed_files
         if is_infrastructure_file(f, settings.infra_dir, settings.infra_tool)
+        or f in classified_iac
     ]
     doc_files = [f for f in changed_files if is_documentation_file(f, settings.doc_dirs)]
     where = settings.describe_locations()
@@ -634,7 +640,10 @@ def check_readme_freshness(
         handler_names = extract_handler_names(relevant_handler_files, cfg)
         infra_names = extract_infrastructure_names(
             changed_files, settings.infra_dir, settings.infra_tool
-        )
+        ) + [
+            f.rsplit(".", 1)[0] for f in infra_files
+            if not is_infrastructure_file(f, settings.infra_dir, settings.infra_tool)
+        ]
 
         analysis = analyze_readme_with_claude(
             docs_diff, handler_names, infra_names, usage_tracker, workspace_id=owning_ws
