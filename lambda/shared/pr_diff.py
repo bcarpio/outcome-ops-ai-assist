@@ -192,11 +192,17 @@ class ChangeBlock:
             0 when inserted at the top of the file. ``None`` otherwise.
         head_anchor: First added HEAD (RIGHT-side) line in this run, or
             ``None`` for a deletion-only run (ADR-031: never fabricate a line).
+        head_last_added: Last added HEAD line in this run, or ``None`` for a
+            deletion-only run. Added lines of a run are contiguous on the
+            HEAD side, so ``head_anchor..head_last_added`` is the inserted
+            span (BREAKING_CHANGES uses it to tell a new sibling definition
+            from an edit inside the previous symbol's body, ADR-054).
     """
 
     removed_base_lines: Tuple[int, ...]
     insert_after_base_line: Optional[int]
     head_anchor: Optional[int]
+    head_last_added: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -265,19 +271,22 @@ def change_blocks(file_diff: str) -> List[ChangeBlock]:
     removed: List[int] = []
     insert_after: Optional[int] = None
     anchor: Optional[int] = None
+    last_added: Optional[int] = None
     in_run = False
 
     def _flush() -> None:
-        nonlocal removed, insert_after, anchor, in_run
+        nonlocal removed, insert_after, anchor, last_added, in_run
         if in_run:
             blocks.append(ChangeBlock(
                 removed_base_lines=tuple(removed),
                 insert_after_base_line=None if removed else insert_after,
                 head_anchor=anchor,
+                head_last_added=last_added,
             ))
         removed = []
         insert_after = None
         anchor = None
+        last_added = None
         in_run = False
 
     for raw in file_diff.split("\n"):
@@ -312,6 +321,7 @@ def change_blocks(file_diff: str) -> List[ChangeBlock]:
                 insert_after = base_line - 1
             if anchor is None:
                 anchor = head_line
+            last_added = head_line
             head_line += 1
             head_left -= 1
         elif raw.startswith(" "):

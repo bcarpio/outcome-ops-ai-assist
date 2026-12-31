@@ -6,7 +6,8 @@ Go symbol/edge extractor backed by Tree-sitter.
 Emits:
 
   * ``defines`` for every top-level ``func`` (including methods — i.e.
-    ``func (r Receiver) Name()``).
+    ``func (r Receiver) Name()``), carrying its ``Signature`` (parameter
+    names + types in source order, result verbatim).
   * ``imports`` for every import spec inside an ``import`` block or
     standalone ``import "x"``. Aliased and dot imports map to ``*``.
   * ``calls`` for every call expression at the body level.
@@ -24,7 +25,7 @@ from typing import Iterator, List, Optional
 import tree_sitter_go as tsg
 from tree_sitter import Language, Node, Parser
 
-from .base import Fact, make_symbol_id, register_language
+from .base import Fact, Param, Signature, make_symbol_id, register_language
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,43 @@ def _callee_name(fn_node: Node, source: bytes) -> Optional[str]:
     return None
 
 
+def _extract_signature_go(fn_node: Node, source: bytes) -> Signature:
+    """Build a Signature from a tree-sitter Go function/method node.
+
+    ``a, b int`` yields one Param per name, each typed ``int``. A variadic
+    parameter's type keeps its ``...`` spelling. An unnamed parameter
+    (``func F(int)``) gets an empty name so the type still counts. The
+    result is captured verbatim (``int`` or ``(int, error)``), or None
+    when the function returns nothing. The receiver is not a parameter: it
+    is already the symbol's namespace. ADR-027: capture what the parser
+    sees, never paraphrase.
+    """
+
+    params: List[Param] = []
+    parameters = _child_by_field(fn_node, "parameters")
+    if parameters is not None:
+        for child in parameters.children:
+            if child.type not in (
+                "parameter_declaration", "variadic_parameter_declaration"
+            ):
+                continue
+            type_node = _child_by_field(child, "type")
+            type_text = _node_text(type_node, source) if type_node else None
+            if type_text and child.type == "variadic_parameter_declaration":
+                type_text = f"...{type_text}"
+            names = child.children_by_field_name("name")
+            if not names:
+                params.append(Param(name="", type=type_text))
+                continue
+            for name_node in names:
+                params.append(
+                    Param(name=_node_text(name_node, source), type=type_text)
+                )
+    result = _child_by_field(fn_node, "result")
+    returns = _node_text(result, source) if result is not None else None
+    return Signature(params=tuple(params), returns=returns or None)
+
+
 def _emit_function_or_method(
     fn_node: Node,
     source: bytes,
@@ -170,6 +208,7 @@ def _emit_function_or_method(
         file_path=file_path,
         line=fn_node.start_point[0] + 1,
         language="go",
+        signature=_extract_signature_go(fn_node, source),
     )
 
     body = _child_by_field(fn_node, "body")

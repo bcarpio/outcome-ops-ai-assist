@@ -404,7 +404,11 @@ def _render_signature(sig) -> str:
     for p in getattr(sig, "params", ()) or ():
         name = getattr(p, "name", "")
         type_str = getattr(p, "type", None)
-        parts.append(f"{name}: {type_str}" if type_str else name)
+        # An unnamed parameter (Go ``func F(int)``) renders as its type.
+        if name and type_str:
+            parts.append(f"{name}: {type_str}")
+        else:
+            parts.append(name or type_str or "")
     returns = getattr(sig, "returns", None)
     suffix = f" -> {returns}" if returns else ""
     if not parts and not returns:

@@ -452,6 +452,7 @@ def symbol_graph_consumers(
     *,
     first_added_by_file: Optional[Dict[str, int]] = None,
     reader: Any = None,
+    head_texts: Optional[Mapping[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Plane 1 (ADR-054): real code-symbol consumers of the changed symbols.
 
@@ -472,6 +473,13 @@ def symbol_graph_consumers(
       two functions, so the block changes a symbol only when BOTH L and L + 1
       resolve to the SAME symbol (insertion inside its body). L == 0 (top of
       file) or a side that does not resolve means no symbol is changed.
+      The graph has no end lines, so after the LAST symbol of a file (or in
+      the gap after a function's closing line) both sides resolve to that
+      symbol even when the insertion is a new sibling. New-definition rule:
+      when the inserted HEAD lines start a definition of a DIFFERENT symbol
+      (per the head parse, see ``_defines_new_sibling``) the block is a new
+      sibling and changes nothing. Without head text or a head parse the
+      block is still treated as a body edit (fail toward reporting).
 
     Args:
         workspace_ids: candidate scope (the repo's workspace + is_global ones);
@@ -482,6 +490,9 @@ def symbol_graph_consumers(
         first_added_by_file: {repo_relative_path: first added HEAD line};
             the anchor fallback for a block without its own ``head_anchor``
             (e.g. a deletion-only block).
+        head_texts: {repo_relative_path: decoded head content}; lets a pure
+            insertion be recognised as a new sibling definition. A file
+            absent from it keeps the body-edit behaviour.
 
     Returns:
         ``(consumers, undetermined_files)``.
@@ -519,6 +530,7 @@ def symbol_graph_consumers(
         from shared import symbol_graph_reader as reader
 
     first_added_by_file = first_added_by_file or {}
+    head_texts = head_texts or {}
     consumers: List[Dict[str, Any]] = []
     undetermined: List[str] = []
     seen = set()
@@ -576,6 +588,16 @@ def symbol_graph_consumers(
                     line_cache[line] = hit
                 return line_cache[line]
 
+            # Head-side defines, parsed once per file and only when a pure
+            # insertion needs them (None = no head text or no parse).
+            head_defs_cache: List[Optional[List[Any]]] = []
+
+            def _head_defs() -> Optional[List[Any]]:
+                if not head_defs_cache:
+                    head_defs_cache.append(_head_defines(
+                        file_path, head_texts.get(file_path)))
+                return head_defs_cache[0]
+
             # 1. Resolve the enclosing symbols the PR actually changed, on
             #    BASE-side lines.
             resolved: Dict[str, str] = {}  # target_symbol_id -> workspace_id
@@ -600,7 +622,17 @@ def symbol_graph_consumers(
                         before_hit = _resolve(after)
                         after_hit = _resolve(after + 1)
                         if before_hit and after_hit and before_hit[0] == after_hit[0]:
-                            hits.append(before_hit)
+                            if _defines_new_sibling(
+                                block, before_hit[0],
+                                head_texts.get(file_path), _head_defs,
+                            ):
+                                logger.info(
+                                    f"[breaking_changes] insertion after base line "
+                                    f"{after} of {file_path} defines a new symbol; "
+                                    f"not a change to {before_hit[0]}."
+                                )
+                            else:
+                                hits.append(before_hit)
 
                 for sid, ws in hits:
                     if sid not in resolved:
@@ -771,17 +803,16 @@ def _classify_contract_change(
     return "body" if base_key == head_key else "signature"
 
 
-def _head_signatures(
+def _head_defines(
     file_path: str, head_text: Optional[str],
-) -> Optional[Dict[str, Any]]:
-    """Symbol id -> head signature for every ``defines`` fact in the head file.
+) -> Optional[List[Any]]:
+    """Every ``defines`` fact of the head file, in extractor order.
 
     Runs the symbol-graph extractor (bundled into this Lambda as the
-    ``extractor`` package) on the head text, so ids match the graph's.
-    Returns None, meaning "cannot compare" (fail closed), when there is no
-    head text, the extractor is missing, the language has no extractor, the
-    path is one the graph never extracts, or the extractor raises. A symbol
-    defined more than once with differing signatures maps to None.
+    ``extractor`` package) on the head text, so ids and lines match the
+    graph's. Returns None ("no head parse") when there is no head text, the
+    extractor is missing, the language has no extractor, the path is one the
+    graph never extracts, or the extractor raises.
     """
     if head_text is None:
         return None
@@ -801,26 +832,99 @@ def _head_signatures(
         # No size cap: the file is already in the PR; skipping it would
         # read as "symbol removed" instead of "unknown".
         config = extractor.SymbolGraphFilter(max_file_bytes=0)
-        signatures: Dict[str, Any] = {}
-        for fact in extractor.extract_facts_from_bytes(
-            file_path, language, head_text.encode("utf-8"), config=config,
-        ):
-            if fact.kind != "defines":
-                continue
-            sid = fact.target_symbol_id
-            if sid in signatures and (
-                _signature_key(signatures[sid]) != _signature_key(fact.signature)
-            ):
-                signatures[sid] = None  # overloads: ambiguous, fail closed
-            elif sid not in signatures:
-                signatures[sid] = fact.signature
-        return signatures
+        return [
+            fact for fact in extractor.extract_facts_from_bytes(
+                file_path, language, head_text.encode("utf-8"), config=config,
+            )
+            if fact.kind == "defines"
+        ]
     except Exception as e:  # noqa: BLE001 -- ImportError, parse errors: fail closed
         logger.warning(
             f"[breaking_changes] head signature extraction failed for "
             f"{file_path}: {e}; failing closed (manual review)."
         )
         return None
+
+
+def _head_signatures(
+    file_path: str, head_text: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Symbol id -> head signature for every ``defines`` fact in the head file.
+
+    Returns None, meaning "cannot compare" (fail closed), whenever
+    ``_head_defines`` has no head parse. A symbol defined more than once
+    with differing signatures maps to None.
+    """
+    defines = _head_defines(file_path, head_text)
+    if defines is None:
+        return None
+    signatures: Dict[str, Any] = {}
+    for fact in defines:
+        sid = fact.target_symbol_id
+        if sid in signatures and (
+            _signature_key(signatures[sid]) != _signature_key(fact.signature)
+        ):
+            signatures[sid] = None  # overloads: ambiguous, fail closed
+        elif sid not in signatures:
+            signatures[sid] = fact.signature
+    return signatures
+
+
+# Comment / decorator / annotation markers. A HEAD line in an inserted span
+# that starts with one of these documents or decorates the definition below
+# it rather than extending the previous symbol's body.
+_LEAD_IN_PREFIXES: Tuple[str, ...] = ("//", "/*", "*", "#", "@", "[")
+_BRACKET_ONLY_CHARS = frozenset("{}()[];,")
+
+
+def _is_lead_in_line(text: str) -> bool:
+    """True for a line that cannot be a statement of the previous symbol:
+    blank, brackets/terminators only (a closing ``}`` diff alignment may
+    attribute to the insertion), or a comment/decorator/annotation."""
+    stripped = text.strip()
+    if not stripped or set(stripped) <= _BRACKET_ONLY_CHARS:
+        return True
+    return stripped.startswith(_LEAD_IN_PREFIXES)
+
+
+def _defines_new_sibling(
+    block: Any,
+    enclosing_sid: str,
+    head_text: Optional[str],
+    head_defines: Any,
+) -> bool:
+    """New-definition rule (ADR-054 plane 1) for a pure insertion.
+
+    True when the inserted HEAD span (``block.head_anchor`` ..
+    ``block.head_last_added``) contains the start line of a head ``defines``
+    fact for a symbol other than ``enclosing_sid``, and every inserted line
+    before that start is a lead-in (blank, bracket-only, comment, decorator).
+    Extractors emit only top-level and member definitions, never a function
+    nested in a body, so such a start is a sibling of the enclosing symbol.
+
+    ``head_defines`` is a zero-argument callable returning the head defines
+    facts (or None), so the head file is parsed only when this rule runs.
+    Returns False (keep reporting the enclosing symbol) when the span, the
+    head text or the head parse is unavailable, or when a statement precedes
+    the new definition in the same run (it may extend the enclosing body).
+    """
+    first = getattr(block, "head_anchor", None)
+    last = getattr(block, "head_last_added", None)
+    if not isinstance(first, int) or not isinstance(last, int) or last < first:
+        return False
+    if head_text is None:
+        return False
+    defines = head_defines()
+    if not defines:
+        return False
+    starts = sorted(
+        int(f.line) for f in defines
+        if first <= int(f.line) <= last and f.target_symbol_id != enclosing_sid
+    )
+    if not starts:
+        return False
+    head_lines = head_text.splitlines()
+    return all(_is_lead_in_line(line) for line in head_lines[first - 1:starts[0] - 1])
 
 
 # Detail/finding wording per contract-breaking change kind.
@@ -830,8 +934,9 @@ _CONTRACT_CHANGE_TEXT: Dict[str, str] = {
 }
 
 
-# Plane-2 PASS wording removed from ``details`` when plane 1 upgrades the
-# verdict to WARN, so a WARN never carries "safe to merge" text.
+# Plane-2 PASS wording removed from ``details`` whenever plane 1 lists a
+# consumer (any change kind) or fails closed, so details that name a consumer
+# never also say "no consumers" or "safe to merge" (ADR-054).
 _PLANE2_PASS_LINES = frozenset({
     "No direct consumers detected in knowledge base.",
     "These may be new handlers, internal-only, or not yet documented.",
@@ -1215,6 +1320,7 @@ def check_breaking_changes(
             plane1_consumers, plane1_undetermined = symbol_graph_consumers(
                 scope_workspace_ids, bare_repo, changed_blocks_by_file,
                 first_added_by_file=first_added_by_file, reader=reader,
+                head_texts=head_texts,
             )
             # The worker's diff includes every file it could fetch and diff,
             # even one with no changes, so a plane-1 file missing from it
@@ -1257,9 +1363,10 @@ def check_breaking_changes(
             c for c in plane1_consumers if _kind(c) == "unknown"]
         body_consumers = [c for c in plane1_consumers if _kind(c) == "body"]
 
-        if contract_consumers or unknown_consumers or plane1_undetermined:
-            # One verdict: plane 1 is about to WARN, so drop the plane-2 PASS
-            # wording that would otherwise sit next to it.
+        if plane1_consumers or plane1_undetermined:
+            # One verdict: plane 1 lists a consumer or fails closed, so drop
+            # the plane-2 "no consumers / safe to merge" wording that would
+            # otherwise contradict it (ADR-054).
             details[:] = [d for d in details if d not in _PLANE2_PASS_LINES]
             # Drop the blank separators the removed lines leave behind.
             while details and details[-1] == "":

@@ -71,3 +71,67 @@ class TestNameCollisions:
         a_methods = [i for i in ids if "A::Helper" in i]
         b_methods = [i for i in ids if "B::Helper" in i]
         assert a_methods and b_methods
+
+
+class TestSignatures:
+    """``defines`` facts carry the Go signature so BREAKING_CHANGES can compare
+    a function's base and head contract (ADR-054)."""
+
+    SOURCE = b"""package mathx
+
+func Add(a, b int) int { return a + b }
+
+func Join(sep string, parts ...string) (string, error) { return "", nil }
+
+func Ignore(int, string) {}
+
+func (s *Service) Confirm(id string) bool { return true }
+"""
+
+    @pytest.fixture
+    def sigs(self):
+        from extractor import extract_facts_from_bytes
+
+        facts = extract_facts_from_bytes("mathx/mathx.go", "go", self.SOURCE)
+        return {
+            f.target_symbol_id: f.signature
+            for f in facts if f.kind == "defines"
+        }
+
+    @staticmethod
+    def _params(sig):
+        return [(p.name, p.type) for p in sig.params]
+
+    def test_grouped_names_share_the_type(self, sigs):
+        sig = sigs["go:mathx::Add"]
+        assert self._params(sig) == [("a", "int"), ("b", "int")]
+        assert sig.returns == "int"
+
+    def test_variadic_and_multiple_results(self, sigs):
+        sig = sigs["go:mathx::Join"]
+        assert self._params(sig) == [("sep", "string"), ("parts", "...string")]
+        assert sig.returns == "(string, error)"
+
+    def test_unnamed_params_and_no_result(self, sigs):
+        sig = sigs["go:mathx::Ignore"]
+        assert self._params(sig) == [("", "int"), ("", "string")]
+        assert sig.returns is None
+
+    def test_method_receiver_is_not_a_param(self, sigs):
+        sig = sigs["go:mathx::Service::Confirm"]
+        assert self._params(sig) == [("id", "string")]
+        assert sig.returns == "bool"
+
+    def test_parameter_added_changes_the_signature(self):
+        from extractor import extract_facts_from_bytes
+
+        def sig(src):
+            return next(
+                f.signature for f in extract_facts_from_bytes("mathx/mathx.go", "go", src)
+                if f.kind == "defines")
+
+        base = sig(b"package mathx\nfunc Add(a, b int) int { return a + b }\n")
+        head = sig(b"package mathx\nfunc Add(a, b, factor int) int { return a + b }\n")
+        same = sig(b"package mathx\nfunc Add(a, b int) int { return b + a }\n")
+        assert base != head
+        assert base == same

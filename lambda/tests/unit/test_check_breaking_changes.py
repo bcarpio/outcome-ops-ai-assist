@@ -1883,3 +1883,433 @@ class TestPlane1UnavailableIsUnread:
         assert result["details"][-1] == (
             "- `lambda/shared/util.py`: not evaluated (symbol graph unavailable)")
         assert not any("handler.py`: not evaluated" in d for d in result["details"])
+
+
+# ---------------------------------------------------------------------------
+# Live-fixture shapes: a new function appended after the LAST function of a
+# file must not be reported as a change to that function (ADR-054 plane 1,
+# new-definition rule). The graph's file index is start-line only, emulated
+# here from a real extractor parse of the BASE text.
+# ---------------------------------------------------------------------------
+
+_FIXTURE_REPO = "polyglot-shared"
+_CONSUMER_REPO = "polyglot-consumer"
+
+
+def _writer_signature(sig):
+    """The symbol-graph writer's stored shape for an extractor Signature."""
+    if sig is None:
+        return None
+    return {
+        "params": [{"name": p.name, **({"type": p.type} if p.type else {})}
+                   for p in sig.params],
+        **({"returns": sig.returns} if sig.returns else {}),
+    }
+
+
+def _base_graph_reader(path, base_text, with_signatures=True):
+    """A fake reader whose defines rows are the extractor's parse of
+    ``base_text``: ``at(line)`` follows the start-line-only rule, every
+    symbol has one caller in another repo, and ``definitions`` returns the
+    base row (with the writer-shaped signature unless disabled)."""
+    import extractor
+
+    language = extractor.language_for_path(path)
+    defines = [f for f in extractor.extract_facts_from_bytes(
+        path, language, base_text.encode("utf-8")) if f.kind == "defines"]
+    ordered = sorted(defines, key=lambda f: (f.line, len(f.target_symbol_id)))
+    n_lines = len(base_text.splitlines()) + 5
+
+    by_line = {}
+    for line in range(1, n_lines + 1):
+        enclosing = [f for f in ordered if f.line <= line]
+        if enclosing:
+            by_line[line] = enclosing[-1].target_symbol_id
+
+    rows = {
+        f.target_symbol_id: SimpleNamespace(
+            repo=_FIXTURE_REPO, file_path=path, line=f.line,
+            source_symbol_id=f.source_symbol_id,
+            signature=_writer_signature(f.signature) if with_signatures else None)
+        for f in defines
+    }
+
+    class _Reader(TestSymbolGraphConsumers._FakeSGR):
+        def callers(self, ws, sid):
+            return SimpleNamespace(sites=[SimpleNamespace(
+                repo=_CONSUMER_REPO, file_path="app/use.txt", line=7,
+                source_symbol_id="app::main")], complete=True)
+
+        def definitions(self, ws, sid):
+            row = rows.get(sid)
+            return SimpleNamespace(sites=[row] if row else [], complete=True)
+
+    return _Reader(by_line=by_line)
+
+
+def _blocks_for(path, base_text, head_text):
+    from shared import pr_diff
+
+    diff = pr_diff.compute_file_diff(
+        base_text.encode("utf-8"), head_text.encode("utf-8"), path)
+    return pr_diff.change_blocks(diff)
+
+
+_JAVA_PATH = "src/main/java/com/acme/MathUtils.java"
+_JAVA_BASE = """package com.acme;
+
+public class MathUtils {
+    public int add(int a, int b) {
+        return a + b;
+    }
+
+    public int multiply(int a, int b) {
+        return a * b;
+    }
+}
+"""
+_JAVA_HEAD = _JAVA_BASE.replace("""        return a * b;
+    }
+}
+""", """        return a * b;
+    }
+
+    /** Integer division. */
+    public int divide(int a, int b) {
+        return a / b;
+    }
+}
+""")
+
+_GO_PATH = "mathx/mathx.go"
+_GO_BASE = """package mathx
+
+func Add(a, b int) int {
+\treturn a + b
+}
+
+func Multiply(a, b int) int {
+\treturn a * b
+}
+"""
+_GO_HEAD = _GO_BASE + """
+// Divide divides a by b.
+func Divide(a, b int) int {
+\treturn a / b
+}
+
+func Parse(s string) (int, error) {
+\treturn 0, nil
+}
+"""
+
+_TS_PATH = "src/mathx.ts"
+_TS_BASE = """export function add(a: number, b: number): number {
+  return a + b;
+}
+
+export function multiply(a: number, b: number): number {
+  return a * b;
+}
+"""
+_TS_HEAD = _TS_BASE + """
+export function divide(a: number, b: number): number {
+  return a / b;
+}
+"""
+
+_CS_PATH = "src/Acme/MathUtils.cs"
+_CS_BASE = """namespace Acme
+{
+    public class MathUtils
+    {
+        public int Add(int a, int b)
+        {
+            return a + b;
+        }
+
+        public int Multiply(int a, int b)
+        {
+            return a * b;
+        }
+    }
+}
+"""
+_CS_HEAD = _CS_BASE.replace("""            return a * b;
+        }
+    }
+""", """            return a * b;
+        }
+
+        public int Divide(int a, int b)
+        {
+            return a / b;
+        }
+    }
+""")
+
+_PY_PATH = "lambda/shared/mathx.py"
+_PY_BASE = """def add(a, b):
+    return a + b
+
+
+def multiply(a, b):
+    return a * b
+"""
+_PY_HEAD = _PY_BASE + """
+
+@cached
+def divide(a, b):
+    return a / b
+"""
+
+_APPEND_FIXTURES = [
+    pytest.param(_JAVA_PATH, _JAVA_BASE, _JAVA_HEAD, id="java"),
+    pytest.param(_GO_PATH, _GO_BASE, _GO_HEAD, id="go"),
+    pytest.param(_TS_PATH, _TS_BASE, _TS_HEAD, id="typescript"),
+    pytest.param(_CS_PATH, _CS_BASE, _CS_HEAD, id="csharp"),
+    pytest.param(_PY_PATH, _PY_BASE, _PY_HEAD, id="python"),
+]
+
+
+class TestNewDefinitionAfterLastSymbol:
+    """New-definition rule: an insertion that starts a new definition is a new
+    sibling, not a change to the symbol the start-line-only index returns."""
+
+    @pytest.mark.parametrize("path,base,head", _APPEND_FIXTURES)
+    def test_appended_function_is_not_a_change_to_the_last_one(self, path, base, head):
+        blocks = _blocks_for(path, base, head)
+        assert blocks and all(not b.removed_base_lines for b in blocks)
+        consumers, undetermined = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {path: blocks},
+            reader=_base_graph_reader(path, base), head_texts={path: head})
+        assert consumers == []
+        assert undetermined == []
+
+    @pytest.mark.parametrize("path,base,head", _APPEND_FIXTURES)
+    def test_without_head_text_still_reports_the_last_symbol(self, path, base, head):
+        """No head parse: fail toward reporting (today's behaviour)."""
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {path: _blocks_for(path, base, head)},
+            reader=_base_graph_reader(path, base))
+        assert len({c["changed_symbol_id"] for c in consumers}) == 1
+
+    def test_insertion_inside_last_body_still_flags_it(self):
+        head = _GO_BASE.replace("\treturn a * b\n", "\tlog(a)\n\treturn a * b\n")
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {_GO_PATH: _blocks_for(_GO_PATH, _GO_BASE, head)},
+            reader=_base_graph_reader(_GO_PATH, _GO_BASE),
+            head_texts={_GO_PATH: head})
+        assert [c["changed_symbol_id"] for c in consumers] == ["go:mathx::Multiply"]
+
+    def test_statement_before_new_definition_still_flags_enclosing(self):
+        """A run that extends the previous body and then starts a new function
+        may change the previous symbol: keep reporting it."""
+        base = "def multiply(a, b):\n    return a * b\n"
+        head = ("def multiply(a, b):\n    return a * b\n    audit(a)\n"
+                "\ndef divide(a, b):\n    return a / b\n")
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {_PY_PATH: _blocks_for(_PY_PATH, base, head)},
+            reader=_base_graph_reader(_PY_PATH, base), head_texts={_PY_PATH: head})
+        assert [c["changed_symbol_id"] for c in consumers] == [
+            "python:lambda.shared.mathx::multiply"]
+
+    def test_same_symbol_overload_is_still_a_change(self):
+        """A new definition with the enclosing symbol's own id (overload) is
+        not a new sibling: report it so the signature compare decides."""
+        head = _JAVA_HEAD.replace("public int divide(", "public int multiply(")
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO,
+            {_JAVA_PATH: _blocks_for(_JAVA_PATH, _JAVA_BASE, head)},
+            reader=_base_graph_reader(_JAVA_PATH, _JAVA_BASE),
+            head_texts={_JAVA_PATH: head})
+        assert [c["changed_symbol_id"] for c in consumers] == [
+            "java:com.acme::MathUtils::multiply"]
+
+    def test_head_parse_failure_still_flags(self):
+        import extractor
+        with patch.object(extractor, "extract_facts_from_bytes",
+                          side_effect=RuntimeError("boom")):
+            consumers, _ = symbol_graph_consumers(
+                ["ws1"], _FIXTURE_REPO,
+                {_GO_PATH: [_blk(after=9, head=10)]},
+                reader=TestSymbolGraphConsumers._FakeSGR(
+                    by_line={9: "go:mathx::Multiply", 10: "go:mathx::Multiply"},
+                    callers_result=SimpleNamespace(sites=[SimpleNamespace(
+                        repo="other", file_path="a.go", line=1,
+                        source_symbol_id="x")], complete=True)),
+                head_texts={_GO_PATH: _GO_HEAD})
+        assert [c["changed_symbol_id"] for c in consumers] == ["go:mathx::Multiply"]
+
+    def test_head_parsed_once_per_file(self):
+        head = _GO_HEAD
+        blocks = _blocks_for(_GO_PATH, _GO_BASE, head)
+        with patch.object(handler_module, "_head_defines",
+                          wraps=handler_module._head_defines) as spy:
+            symbol_graph_consumers(
+                ["ws1"], _FIXTURE_REPO, {_GO_PATH: blocks + blocks},
+                reader=_base_graph_reader(_GO_PATH, _GO_BASE),
+                head_texts={_GO_PATH: head})
+        assert spy.call_count == 1
+
+    def test_appended_java_method_end_to_end_passes_without_consumer_text(self):
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=["ws1"]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 7, f"acme/{_FIXTURE_REPO}", [_JAVA_PATH],
+                "query-kb-lambda",
+                anchors={_JAVA_PATH: [12]},
+                change_blocks={_JAVA_PATH: _blocks_for(_JAVA_PATH, _JAVA_BASE, _JAVA_HEAD)},
+                head_texts={_JAVA_PATH: _JAVA_HEAD},
+                reader=_base_graph_reader(_JAVA_PATH, _JAVA_BASE),
+            )
+        assert result["status"] == "PASS"
+        assert result["findings"] == []
+        assert not any("multiply" in d for d in result["details"])
+
+
+class TestDefinesNewSiblingRule:
+    """Edge cases of the pure new-definition predicate."""
+
+    _defines_new_sibling = staticmethod(handler_module._defines_new_sibling)
+
+    @staticmethod
+    def _defs(*pairs):
+        return lambda: [SimpleNamespace(line=l, target_symbol_id=s) for l, s in pairs]
+
+    def test_missing_span_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=3)
+        assert not self._defines_new_sibling(blk, "a", "x\n", self._defs((3, "b")))
+
+    def test_inverted_span_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=4, head_last_added=3)
+        assert not self._defines_new_sibling(blk, "a", "x\n", self._defs((3, "b")))
+
+    def test_no_head_text_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=3, head_last_added=4)
+        assert not self._defines_new_sibling(blk, "a", None, self._defs((3, "b")))
+
+    def test_no_head_defines_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=1, head_last_added=2)
+        assert not self._defines_new_sibling(blk, "a", "x\ny\n", lambda: None)
+        assert not self._defines_new_sibling(blk, "a", "x\ny\n", lambda: [])
+
+    def test_definition_outside_span_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=1, head_last_added=2)
+        assert not self._defines_new_sibling(
+            blk, "a", "x\ny\nz\n", self._defs((3, "b")))
+
+    def test_lead_in_lines_before_definition(self):
+        text = "}\n\n// doc\n[Attr]\n@Override\n# note\n * more\nfn b\n"
+        blk = SimpleNamespace(head_anchor=1, head_last_added=8)
+        assert self._defines_new_sibling(blk, "a", text, self._defs((8, "b")))
+
+
+class TestPlane1ConsumerNeverNextToSafeText:
+    """Any plane-1 consumer, including a body-only change that stays PASS,
+    removes the plane-2 "no consumers / safe to merge" wording (ADR-054)."""
+
+    PATH = "lambda/hello/handler.py"
+    SID = "python:lambda.hello.handler::handler"
+
+    def _reader(self):
+        return TestSymbolGraphConsumers._FakeSGR(
+            at_line=SimpleNamespace(target_symbol_id=self.SID),
+            callers_result=SimpleNamespace(sites=[SimpleNamespace(
+                repo="consumer", file_path="app/use.py", line=3,
+                source_symbol_id="x")], complete=True),
+            definitions_result=SimpleNamespace(sites=[SimpleNamespace(
+                repo="outcome-ops-ai-assist", file_path=self.PATH, line=1,
+                source_symbol_id="m",
+                signature={"params": [{"name": "event"}, {"name": "context"}]})],
+                complete=True),
+        )
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    def test_body_only_consumer_drops_plane2_pass_lines(self, _mock_scope):
+        with patch('breaking_changes_handler.query_vector_search', return_value=[]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 123, "bcarpio/outcome-ops-ai-assist",
+                [self.PATH], "query-kb-lambda",
+                anchors={self.PATH: [2]},
+                change_blocks={self.PATH: [_blk(removed=(2,), head=2)]},
+                head_texts={self.PATH:
+                            "def handler(event, context):\n    return 2\n"},
+                reader=self._reader(),
+            )
+        assert result["status"] == "PASS"
+        details = result["details"]
+        assert any("Behaviour changed (signature unchanged)" in d for d in details)
+        for line in (
+            "No direct consumers detected in knowledge base.",
+            "These may be new handlers, internal-only, or not yet documented.",
+            "Changes appear safe to merge.",
+        ):
+            assert line not in details
+        assert not any("safe to merge" in d for d in details)
+        assert any(d.startswith("Modified 1 file(s)") for d in details)
+
+
+class TestGoContractCompare:
+    """Go functions compare like every other language once the graph row
+    carries the Go signature the extractor now writes."""
+
+    def _run(self, head):
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=["ws1"]):
+            return check_breaking_changes(
+                "BREAKING_CHANGES", 9, f"acme/{_FIXTURE_REPO}", [_GO_PATH],
+                "query-kb-lambda",
+                anchors={_GO_PATH: [3]},
+                change_blocks={_GO_PATH: _blocks_for(_GO_PATH, _GO_BASE, head)},
+                head_texts={_GO_PATH: head},
+                reader=_base_graph_reader(_GO_PATH, _GO_BASE),
+            )
+
+    def test_go_head_signatures(self):
+        out = _head_signatures(_GO_PATH, _GO_BASE)
+        sig = out["go:mathx::Add"]
+        assert [(p.name, p.type) for p in sig.params] == [("a", "int"), ("b", "int")]
+        assert sig.returns == "int"
+
+    def test_go_parameter_added_is_changed_signature(self):
+        head = _GO_BASE.replace("func Add(a, b int) int", "func Add(a, b, factor int) int")
+        result = self._run(head)
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "Contract change with consumers in other repos (symbol graph)")
+        assert any("`go:mathx::Add` changed signature" in d for d in result["details"])
+        assert not any("Could not compare" in d for d in result["details"])
+
+    def test_go_result_change_is_changed_signature(self):
+        head = _GO_BASE.replace("func Add(a, b int) int", "func Add(a, b int) int64")
+        result = self._run(head)
+        assert result["status"] == "WARN"
+        assert any("`go:mathx::Add` changed signature" in d for d in result["details"])
+
+    def test_go_body_only_change_compares_equal(self):
+        head = _GO_BASE.replace("\treturn a * b\n", "\treturn b * a\n")
+        result = self._run(head)
+        assert result["status"] == "PASS"
+        assert any(
+            "`go:mathx::Multiply`: Behaviour changed (signature unchanged)" in d
+            for d in result["details"])
+        assert not any("Could not compare" in d for d in result["details"])
+
+    def test_pre_signature_go_row_still_fails_closed(self):
+        """A graph row ingested before Go signatures existed cannot compare."""
+        head = _GO_BASE.replace("func Add(a, b int) int", "func Add(a, b, factor int) int")
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=["ws1"]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 9, f"acme/{_FIXTURE_REPO}", [_GO_PATH],
+                "query-kb-lambda",
+                anchors={_GO_PATH: [3]},
+                change_blocks={_GO_PATH: _blocks_for(_GO_PATH, _GO_BASE, head)},
+                head_texts={_GO_PATH: head},
+                reader=_base_graph_reader(_GO_PATH, _GO_BASE, with_signatures=False),
+            )
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "Could not compare signature for go:mathx::Add - manual review")
