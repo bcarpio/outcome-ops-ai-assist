@@ -1308,7 +1308,11 @@ def get_search_workspace_ids(email) -> List[str]:
     try:
         global_ids = list_global_workspace_ids()
     except ClientError as e:
-        logger.error(f"Error listing global workspaces: {e}")
+        logger.error(
+            f"[search_scope] Error listing global workspaces for {email}; "
+            f"falling back to own and shared scope: {e}",
+            exc_info=True,
+        )
         global_ids = []
     seen = set(ids)
     for ws_id in global_ids:
