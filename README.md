@@ -1,4 +1,4 @@
-# OutcomeOps: Context Engineering for AI-Assisted Development 
+# OutcomeOps: an organizational knowledge layer for your code
 
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=bcarpio_outcome-ops-ai-assist&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=bcarpio_outcome-ops-ai-assist)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=bcarpio_outcome-ops-ai-assist&metric=coverage)](https://sonarcloud.io/summary/new_code?id=bcarpio_outcome-ops-ai-assist)
@@ -9,12 +9,18 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-**OutcomeOps AI Assist** is a generic, language- and framework-agnostic platform for
-AI-powered code generation, pull-request review, and knowledge-base retrieval that deploys
-entirely into your own AWS account. It grounds AI in your organization's standards — ADRs,
-code-maps, and architectural decisions — so generated code and reviews match your patterns
-instead of generic defaults. The platform is **open source under the [Apache License 2.0](LICENSE)**;
-see [CONTRIBUTING.md](CONTRIBUTING.md) to get involved. Security reports go through
+**OutcomeOps AI Assist** answers questions about how your systems actually work: what
+calls this code across your repos, which services talk to each other, which repo already
+does this, and what breaks if you change it. It indexes your repositories alongside sources
+like Confluence, Jira and SharePoint, and cites where each answer came from. In chat, when
+it finds the docs and the code disagreeing on a specific value, it goes with the code and
+says the docs are out of date.
+The same knowledge powers pull request review against your ADRs, ticket-to-PR code
+generation, and an MCP server for your own coding agents. It runs entirely in your AWS
+account.
+
+The platform is **open source under the [Apache License 2.0](LICENSE)**; see
+[CONTRIBUTING.md](CONTRIBUTING.md) to get involved. Security reports go through
 [SECURITY.md](SECURITY.md).
 
 > **Trademark:** "OutcomeOps" and the OutcomeOps logo are trademarks of OutcomeOps LLC.
@@ -23,25 +29,18 @@ see [CONTRIBUTING.md](CONTRIBUTING.md) to get involved. Security reports go thro
 
 ---
 
-AI generates generic code. You need code that matches **YOUR** standards.
-
-**The problem:** Engineers spend hours adapting AI-generated code to organizational patterns, standards, and architecture decisions.
-
-**The solution:** Give AI access to your organizational knowledge—ADRs, code-maps, architectural decisions—so it generates code that already matches your patterns.
-
-This is Context Engineering. This is OutcomeOps.
-
-[Learn more about the OutcomeOps Methodology →](https://www.outcomeops.ai)
-
----
-
 ## The Organizational Intelligence Layer
 
-Five departments. One substrate. OutcomeOps is the intelligence layer underneath
-every AI tool you ship: your ADRs, standards, and code from 12 source integrations,
-anchored to the current state of the code, with every retrieval cited and every
-interaction audited in your own AWS account. PR review, chat, code generation, and
-your own coding agents all draw on the same layer.
+OutcomeOps is the knowledge layer underneath the AI tools your teams use: your ADRs,
+standards, and code from 14 source integrations, anchored to the current state of the
+code, with retrievals cited and interactions audited in your own AWS account. PR review,
+chat, code generation, and your own coding agents all draw on the same layer.
+
+**Global workspaces** hold standards that apply across the organization. Only an org admin
+can create a workspace or mark one global. Once a workspace is global, any signed-in user
+can read it without a grant: every PR check except README freshness includes it, any user
+can select it in chat, and MCP searches include it by default
+([ADR-037](docs/adr/ADR-037-workspace-scope-is-bidirectional.md)).
 
 <p align="center">
   <a href="https://www.outcomeops.ai/videos/intelligence-layer.mp4">
@@ -78,7 +77,7 @@ More walkthroughs on the [OutcomeOps YouTube channel](https://www.youtube.com/@O
 
 ### Pull Request Review
 
-Every pull request to this repository is reviewed by OutcomeOps itself, against the repo's own ADRs:
+Every pull request opened from a branch of this repository is reviewed by OutcomeOps itself, against the repo's own ADRs. Pull requests from forks are not, because GitHub withholds the repository secrets the review workflow needs to reach AWS:
 
 <p align="center">
   <a href="https://github.com/bcarpio/outcome-ops-ai-assist/pull/19">
@@ -90,49 +89,21 @@ A real review, quoted verbatim: the license check reads the repo's ADR-008 and d
 
 ---
 
-## The Problem With AI Tools Today
-
-**Current AI coding tools:**
-- Generate generic implementations
-- Don't know your architectural decisions
-- Ignore your coding standards
-- Require hours of manual adaptation
-- **You still spend most of your time rewriting AI code**
-
-**OutcomeOps is different:**
-- Understands YOUR codebase patterns
-- Knows YOUR architectural decisions (via ADRs)
-- Generates code matching YOUR standards
-- Includes tests automatically
-- **AI does the work. You do the review.**
-
----
-
 ## How OutcomeOps Works
 
-**1. Ingest Organizational Knowledge**
-- ADRs (Architecture Decision Records)
-- Code-maps (repo structure and patterns)
-- Existing code examples
-- Standards documentation
+**1. Ingest.** Repositories and sources (Confluence, Jira, SharePoint and the other
+integrations) sync into a workspace. By default, personal data is redacted before anything is embedded.
 
-**2. Vector Search + Reranking**
-- When a feature is requested (Jira story, GitHub issue)
-- OutcomeOps queries your knowledge base via semantic vector search
-- Reranks results using Cohere Rerank 3.5 for precision ordering
-- Finds the most relevant patterns, decisions, and examples
+**2. Code maps and the symbol graph.** An AI-written summary is stored for each code unit:
+what it does, what it depends on, and how it talks to other services. Definitions, calls,
+imports and interface implementations are extracted into a symbol graph.
 
-**3. AI Generation with Context**
-- Claude generates code using YOUR context
-- Matches YOUR patterns, not generic templates
-- Includes tests based on YOUR testing standards
-- Creates MR/PR with full implementation
+**3. Retrieval.** Vector search plus Cohere Rerank finds the relevant ADRs, docs and code
+maps. Structural questions ("who calls this?") are answered from the symbol graph and
+cited at file and line.
 
-**4. Automated Review**
-- MR analyzer checks against standards
-- Validates architectural compliance
-- Comments on deviations
-- **Code that's 90% done when you first see it**
+**4. Surfaces.** Chat, the MCP server, pull request review against your ADRs, and code
+generation from a labeled GitHub issue or Jira story all use the same retrieval.
 
 [See detailed architecture →](docs/architecture.md)
 
@@ -145,16 +116,32 @@ Vector search is good at "how do we usually do this?" It cannot reliably answer 
 **A symbol graph for exact answers.** While generating code-maps, OutcomeOps extracts every definition, call, import, and interface implementation into a symbol graph stored in DynamoDB. Structural questions are answered from the graph, not from text similarity:
 - `callers`, `importers`, `implementers`, and `definitions` of a symbol, each with file path and line
 - References resolve across repositories, so a consumer in another repo, or in a workspace that was granted access, is found too ([ADR-055](docs/adr/ADR-055-symbol-graph-cross-module-resolution.md), [ADR-056](docs/adr/ADR-056-cross-repo-symbol-resolution.md))
-- The pull-request breaking-changes check uses it to list every consumer of a changed symbol
+- The pull-request breaking-changes check uses it to list the consumers it can resolve in other repos
 - Chat, code generation, and PR review query the graph alongside vector search, and the same lookups are available as MCP tools (`find_callers`, `find_importers`, `find_implementers`, `find_definitions`)
 - When there are no callers, the answer is an empty list, not a guess
 
-**PII redaction at ingest.** Before a document is embedded, Amazon Comprehend `DetectPiiEntities` runs inside your AWS account and replaces names, Social Security numbers, phone numbers, account numbers, and other personal identifiers with `[REDACTED:TYPE]` placeholders. The vector store, and every chunk retrieved into a prompt, holds only the redacted text ([ADR-051](docs/adr/ADR-051-pii-redaction-at-ingest.md)).
+**PII redaction at ingest.** Before a document is embedded, Amazon Comprehend `DetectPiiEntities` runs inside your AWS account and replaces names, Social Security numbers, phone numbers, account numbers, and other personal identifiers with `[REDACTED:TYPE]` placeholders. In a `STRICT` workspace (the default), the vector store, and every chunk retrieved from it, holds only the redacted text ([ADR-051](docs/adr/ADR-051-pii-redaction-at-ingest.md)).
 - Technical identifiers developers need (URLs, IP addresses, MAC addresses, timestamps) are kept by default; the skip list is the `pii_redaction_skip_types` tfvar
 - Every workspace is `STRICT` by default. An admin can set one to `NONE` (for example HR or support content where redaction defeats the purpose), and that change is written to the audit log with the old and new mode
 - `pii_redaction_enabled` is the org-wide kill switch
 - With `audit_stream_export_enabled`, the audit log streams through Kinesis as OCSF v1.3.0 events to your SIEM
-- The raw source copy in your S3 bucket is deliberately left unredacted, so `read_source` and code generation work from the real code
+- Redaction covers what is stored in the vector index. Source code is read as written wherever exact code matters: code-map generation, PR checks, code generation, chat's source-line citations and `read_source`. The raw source copy in your S3 bucket is also left unredacted. So a name or ID hardcoded in a source file can reach the model; this is a deliberate tradeoff for working from the real code ([ADR-051](docs/adr/ADR-051-pii-redaction-at-ingest.md))
+
+---
+
+## Limits
+
+- AWS only.
+- Bedrock usage costs money; see [Cost Estimation](docs/deployment-guide.md#cost-estimation).
+- The symbol graph covers code dependencies: definitions, imports, calls and interface
+  implementations. It does not yet model runtime coupling through queues, events or HTTP
+  ([ADR-054](docs/adr/ADR-054-breaking-change-detection-by-dependency-plane.md)), so
+  questions about which services talk to each other are answered from the code maps by
+  retrieval, not from graph edges.
+- ABAP definitions and references are in the graph, but ABAP has no resolver, so its
+  references are not bound to their definitions, within a repo or across repos.
+- Chat checks its answers against source lines; the MCP search tools do not yet
+  ([#67](https://github.com/bcarpio/outcome-ops-ai-assist/issues/67)).
 
 ---
 
@@ -163,7 +150,7 @@ Vector search is good at "how do we usually do this?" It cannot reliably answer 
 **Prerequisites:**
 - GitHub repo with some code
 - AWS account (for Lambda deployment)
-- ADRs or architectural docs (or we'll help you create them)
+- ADRs or architectural docs (see [Getting Started with ADRs](docs/getting-started-with-adrs.md))
 - AWS CLI v2, Terraform 1.5+, and Docker installed
 - See [Getting Started](docs/getting-started.md) for the full prerequisite
   list (VPC, domain/cert, Azure AD). The chat UI and MCP server deploy by
@@ -176,9 +163,9 @@ OutcomeOps is open source under the [Apache License 2.0](LICENSE). Clone the rep
 
 A first deployment takes roughly 30 to 45 minutes (most of it building the Lambda layers and container images, see [Getting Started](docs/getting-started.md)):
 - Deploy infrastructure to your AWS account
-- Configure GitHub webhook
-- Create test issue with label "approved-for-generation"
-- Watch OutcomeOps generate a PR in ~15 minutes
+- For code generation from GitHub issues, add a repo webhook ([Configure the code-generation trigger](docs/getting-started.md#configure-the-code-generation-trigger))
+- For pull request review, add the CI workflow, which calls the analyzer over OIDC with no public webhook ([Trigger PR analysis](docs/getting-started.md#trigger-pr-analysis-ci-no-public-webhook))
+- Create a test issue with the label "approved-for-generation" and watch OutcomeOps open a PR
 
 **New to ADRs?** [Start here →](docs/getting-started-with-adrs.md)
 
@@ -187,13 +174,13 @@ A first deployment takes roughly 30 to 45 minutes (most of it building the Lambd
 
 ## OutcomeOps vs Other AI Coding Tools
 
-**GitHub Copilot / Cursor:** Autocomplete and chat, but no organizational context. Generates generic code requiring manual adaptation to your standards.
+**GitHub Copilot, Cursor, Claude Code:** they can search and index code, including across
+several repos if you set that up. They don't keep a written map of what every repo does,
+linked to a cross-repo symbol graph.
 
-**Devin:** Autonomous agent for tasks, but doesn't know YOUR patterns. Still generates code that needs refactoring to match your conventions.
-
-**ChatGPT / Claude (standalone):** Powerful, but requires pasting context every time. Not scalable. No integration with your codebase.
-
-**OutcomeOps:** Ingests YOUR ADRs, YOUR patterns, YOUR standards. AI generates code that already matches your organization. Review outcomes, not syntax.
+**OutcomeOps:** keeps that map. It writes a code map for every repo, links code
+dependencies across repos in a symbol graph (Python, TypeScript, Java, C# and Go), and
+serves both to those same tools over MCP.
 
 ---
 

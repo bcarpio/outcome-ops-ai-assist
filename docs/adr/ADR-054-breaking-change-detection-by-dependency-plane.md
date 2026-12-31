@@ -1,6 +1,11 @@
 # ADR-054: Breaking-Change Detection by Dependency Plane (Symbol Graph + Infra Topology)
 
-## Status: Proposed
+## Status: Accepted (partially implemented)
+
+Plane 1 (code symbols, through the symbol graph) is implemented. Plane 2
+(message and stream contracts derived from infrastructure topology) is not built
+yet ([#72](https://github.com/bcarpio/outcome-ops-ai-assist/issues/72)), and
+plane 3 (HTTP and API contracts) remains deferred.
 
 ## Context
 
@@ -199,3 +204,5 @@ Plane 1 reports contracts between deployable units, not every call site.
 - v1.2 (2026-11-21): plane 1 reports only consumers in other repos; base/head
   signature comparison (signature change WARNs, body-only change is listed
   without a WARN, uncomparable signature fails closed)
+- v1.3 (2026-12-31): status records that plane 1 is implemented and planes 2
+  and 3 are not

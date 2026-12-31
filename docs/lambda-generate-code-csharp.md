@@ -80,8 +80,8 @@ This means the same C# backend works for:
 - WPF / WinForms (`.xaml`)
 - VB.NET
 
-These represent <20% of F500 .NET surface area. Customers using them should
-file an issue so we can prioritize follow-up discovery rules.
+Customers using them should file an issue so we can prioritize follow-up
+discovery rules.
 
 ## Configuration
 

@@ -18,7 +18,6 @@ Built "Nibiru" - a self-service cloud deployment automation platform when AWS wa
 - Transformed deployment time: **Months → Minutes**
 - Supported **5,000 nodes**, fully managed and monitored
 - Handled **300,000 API calls per week** from product teams globally
-- Delivered production-ready code to customers in minutes, not months
 
 The insight: **Automation removes decisions. Self-service removes bottlenecks.**
 

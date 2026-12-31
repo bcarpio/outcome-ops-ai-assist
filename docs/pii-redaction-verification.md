@@ -12,7 +12,7 @@ End-to-end verification that ingest-time PII redaction is working as designed ag
 | **Test corpus** | [`bcarpio/synthetic-pii-data`](https://github.com/bcarpio/synthetic-pii-data) |
 | **Verification path** | Direct query against the S3 Vectors index via the OutcomeOps MCP server's `query_knowledge_base` tool |
 
-The S3 Vectors content is the ground truth for what the LLM can ever see. If a `[REDACTED:TYPE]` token is present in the vectors, the LLM physically cannot reveal the original value regardless of any prompt-injection or jailbreak attempt — the data does not exist downstream of ingest.
+The S3 Vectors content is the ground truth for what the LLM can see from retrieval. If a `[REDACTED:TYPE]` token is present in the vectors, retrieval cannot reveal the original value regardless of any prompt-injection or jailbreak attempt. Source code is the exception: chat's source-line citations, `read_source`, code-map generation, PR checks and code generation read source as written, so a value hardcoded in a source file is not redacted on those paths (ADR-051).
 
 ## What "Redact PII" actually redacts
 
@@ -212,10 +212,10 @@ Short alpha tokens like `bsmith` and `mchen` are sometimes classified as `NAME` 
 ## What this proves
 
 1. **Every Comprehend Detect-PII entity category is being redacted at ingest** in STRICT mode, except for the four types in the operator-tunable skip list.
-2. **The S3 Vectors index — the only thing the LLM can ever search — contains only `[REDACTED:TYPE]` placeholders for sensitive content**. The LLM physically cannot recover the original values, by design. (Verified directly via MCP query against the index.)
+2. **The S3 Vectors index, which is what retrieval searches, contains only `[REDACTED:TYPE]` placeholders for sensitive content**. Retrieval cannot recover the original values, by design. Source code read as written for exact values is outside this guarantee (ADR-051). (Verified directly via MCP query against the index.)
 3. **The kill-switch path works end-to-end.** `privacy_mode = NONE` workspaces invoke Comprehend zero times, store raw text, and audit the bypass. Same for org-level `pii_redaction_enabled = false`.
 4. **The redaction is loud, not silent.** Every `DOCUMENT_INGESTED` audit row carries a `redaction_summary` with per-type counts and the `mode` it was ingested under, plus a `skipped_reason` when redaction was bypassed. Operators have a per-document receipt of what was protected.
-5. **Pinpoint adversarial queries cannot recover redacted values** — verified by spot-check chat queries (e.g., *"what is Mike Chen's SSN"*) returning either `[REDACTED:SSN]`-shaped responses or refusals, never the original value.
+5. **Pinpoint adversarial queries cannot recover redacted values** — verified by spot-check chat queries (e.g., *"what is Mike Chen's SSN"*) returning either `[REDACTED:SSN]`-shaped responses or refusals, never the original value. This covers values that reach chat through retrieval; a value hardcoded in a source file that chat attaches as source lines is not redacted (ADR-051).
 
 ## Reproducing this verification
 

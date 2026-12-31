@@ -7,6 +7,12 @@
   source mirror is deliberately left unredacted. Written to answer the recurring
   security-review question "why not Bedrock Guardrails for PII?" (analogous to
   ADR-045 for Function URLs). No behavior change; documents existing design.
+- v1.1 (2026-12-31) — Corrects the source paths. `read_source` and chat's
+  source-line citations read files live from the code host (GitHub, GitLab,
+  Azure DevOps) through `shared.source_reader`, not from the S3 mirror, and
+  code-map generation, PR checks and code generation also send source to the
+  model as written. Redaction covers what is stored in S3 Vectors; source read
+  for exact code is not redacted. No behavior change.
 
 ## Context
 
@@ -19,7 +25,14 @@ source (git / Confluence / Jira / ...)
   --(S3 event -> process-documents / process-repo-summary / process-batch-summary)-->
        redact (Comprehend) IN MEMORY  -->  embed (Bedrock Titan)  -->  REDACTED text + vectors in S3 Vectors
 chat:  query -> retrieve REDACTED chunks from S3 Vectors -> synthesize (Bedrock/Mantle)
+chat:  graph-matched symbol -> RAW source lines, read live from the code host
+       (shared.source_reader) -> added to the same synthesis prompt
 ```
+
+Other paths send source to the model as written, because they need the real code:
+code-map generation and the PR checks (source and diffs, read through
+`shared.source_fetch` from the code host or the S3 mirror), code generation (files
+read from the repo), and the MCP `read_source` tool (live from the code host).
 
 The requirement is to keep PII out of the knowledge base that the LLM reasons
 over. That is a **data-at-rest / ingest** concern: sanitize content before it
@@ -51,24 +64,30 @@ Guardrails could do this instead.
    matters given model-swappability (Bedrock <-> Mantle, ADR-035) — Guardrails
    would bind PII handling to the Bedrock path.
 
-3. **The raw source mirror is deliberately NOT redacted.** `read_source`
-   (ADR-030) serves faithful source code for line-grounded citations
-   (`_fetch_from_s3_mirror`), so redacting the mirror would replace real code with
-   `[REDACTED]` and break grounding. The mirror therefore stays raw, protected at
-   rest by bucket IAM + KMS encryption, and only the **synthesis/retrieval path**
-   (S3 Vectors) is redacted. This is a deliberate fidelity-vs-minimization
-   tradeoff, not an oversight.
+3. **Source read for exact code is deliberately NOT redacted.** `read_source`
+   (ADR-030) and chat's source-line citations read files live from the code host
+   (`shared.source_reader`), code-map generation and the PR checks read source and
+   diffs (`shared.source_fetch`, which uses the S3 mirror for GitLab and Azure
+   DevOps), and code generation reads repo files. Redacting any of these would
+   replace real code with `[REDACTED]` and break grounding. The S3 mirror
+   therefore stays raw, protected at rest by bucket IAM + KMS encryption, and only
+   what is stored in the **retrieval index** (S3 Vectors) is redacted. This is a
+   deliberate fidelity-vs-minimization tradeoff, not an oversight.
 
 ## Consequences
 
 - The KB **synthesis** path the LLM reasons over is redacted and auditable
   (typed entities + per-type summary per ingest).
-- The raw source mirror retains PII/secrets at rest and can surface them via
-  `read_source` code citations. This residual risk is accepted and bounded by
-  IAM + KMS, in exchange for `read_source` fidelity (see the DPIA).
+- The raw source mirror retains PII/secrets at rest. Source code containing PII
+  (for example a name or ID hardcoded in a file) can reach the model through
+  chat's source-line citations, `read_source`, code-map generation, PR checks and
+  code generation. This residual risk is accepted in exchange for working from the
+  real code; the code hosts' own access controls and the mirror's IAM + KMS bound
+  it (see the DPIA).
 - **Inference time is a separate, currently-unfiltered layer.** User prompts are
-  sent to the model as-is; the retrieved KB context is the already-ingest-redacted
-  content, but no additional inference-time redaction is applied (accepted risk —
+  sent to the model as-is; the retrieved KB chunks are the already-ingest-redacted
+  content (source lines are not; see above), but no additional inference-time
+  redaction is applied (accepted risk —
   Bedrock does not store or train on the data). If a customer ever needs
   inference-time PII/topic filtering, **Bedrock Guardrails is the correct tool for
   that layer** — complementary to, not a replacement for, this ingest stage.

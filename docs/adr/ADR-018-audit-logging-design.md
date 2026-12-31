@@ -344,6 +344,9 @@ when the first page is dominated by non-matches.
    audit row to the customer's Splunk / Datadog / OpenSearch.
    Out of scope for v1 because the customer's CMK + retention
    posture varies; we'd need a per-customer config surface.
+   Since shipped: with `audit_stream_export_enabled`, the
+   `audit-stream-publisher` Lambda streams every audit event as OCSF
+   through Kinesis (`terraform/kinesis-audit-export.tf`, ADR-060).
 
 ## Related ADRs
 

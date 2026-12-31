@@ -616,8 +616,10 @@ Three tiers, each with a deliberate lifetime:
   emails, phones, addresses, SSNs, passport / driver-license numbers,
   bank routing / account / PIN, all four major credit-card brands' card
   numbers / CVVs / expiries, passwords, and AWS access / secret keys
-  get replaced with `[REDACTED:TYPE]` placeholders before embedding —
-  so the LLM physically cannot reveal the raw value, by design.
+  get replaced with `[REDACTED:TYPE]` placeholders before embedding,
+  so retrieval cannot reveal the raw value. Source code read as written
+  for exact values (chat source-line citations, `read_source`, code-map
+  generation, PR checks, code generation) is not redacted (ADR-051).
   Verified end-to-end via MCP query against the live S3 Vectors index;
   see `docs/pii-redaction-verification.md`.
 - **Per-workspace privacy mode** — workspace admins choose `STRICT`

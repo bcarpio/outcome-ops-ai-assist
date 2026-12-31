@@ -83,7 +83,7 @@ The Lambda determines which checks to run based on changed file patterns:
 
 **Phase 2: AI Code Similarity Detection (AI-Generated Commits Only)**
 - Filters to commits with "Generated with Claude Code" marker
-- Quick pattern matching for known GPL algorithms (80-90% cost savings)
+- Quick pattern matching for known GPL algorithms, so the Claude call runs only when a pattern matches
 - Claude semantic analysis for detected patterns only
 - Returns WARN for HIGH/MEDIUM confidence matches to GPL/AGPL/SSPL projects
 - Advisory-only (never FAIL) to allow human review

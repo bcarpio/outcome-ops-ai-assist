@@ -183,7 +183,9 @@ real decision, not a copy-paste. ADO is the closer template: it is the most rece
   load-bearing and must land before read_source/analyze-pr touch GitLab.
 - GitLab is additive and gated; with `enable_gitlab_integration=false` (default)
   the footprint is zero and existing integrations are untouched.
-- Self-managed GitLab is deferred to the configurable-base-URL change (Decision 1).
+- Self-managed GitLab was deferred to the configurable-base-URL change (Decision 1).
+  It has since shipped: v2.0 (Decision 8) connects gitlab.com and self-managed
+  instances side by side.
 
 ## Alternatives considered
 
