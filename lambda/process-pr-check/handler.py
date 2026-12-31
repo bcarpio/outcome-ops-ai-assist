@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
 from enum import Enum
@@ -31,6 +32,7 @@ from pydantic import BaseModel, Field, field_validator
 # terraform source_path (see lambda-pr-analysis.tf).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shared import dual_write  # noqa: E402
+from shared import github_backoff  # noqa: E402
 
 if TYPE_CHECKING:  # pragma: no cover
     from shared.pr_diff import ChangeBlock, FileDiffInfo  # noqa: F401
@@ -253,6 +255,35 @@ def get_github_token() -> str:
         raise
 
 
+# GitHub write retry on rate limits. Nine PRs analyzed at once tripped
+# GitHub's secondary rate limit (403 + Retry-After) on comment POSTs; the
+# exception re-queued the SQS message and the whole check, Bedrock calls
+# included, re-ran 12 minutes later. Retry only rate-limited responses (429,
+# or a 403 with a rate-limit signal); a permissions 403 and every other error
+# fail exactly as before. Bounds: 3 attempts per call, at most 60 s per
+# sleep, and 120 s of sleep per SQS record across all writes, well inside the
+# 600 s Lambda timeout.
+_GITHUB_RETRY_MAX_ATTEMPTS = 3
+_GITHUB_RETRY_MAX_DELAY_S = 60.0
+_GITHUB_RETRY_BUDGET_S = 120.0
+_github_retry_budget = github_backoff.RetryBudget(_GITHUB_RETRY_BUDGET_S)
+_sleep = time.sleep  # patched in tests
+
+
+def _github_send(send, label: str):
+    """Run one GitHub request through the rate-limit retry wrapper."""
+    return github_backoff.send_with_rate_limit_retry(
+        send,
+        label=label,
+        max_attempts=_GITHUB_RETRY_MAX_ATTEMPTS,
+        max_delay_s=_GITHUB_RETRY_MAX_DELAY_S,
+        budget=_github_retry_budget,
+        sleep=_sleep,
+        log=logger,
+        log_prefix="[github-retry]",
+    )
+
+
 def post_pr_comment(repository: str, pr_number: int, body: str, token: str) -> Dict[str, Any]:
     """
     Post a comment to the PR via GitHub API.
@@ -281,7 +312,10 @@ def post_pr_comment(repository: str, pr_number: int, body: str, token: str) -> D
     payload = {"body": body}
 
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.post(url, headers=headers, json=payload, timeout=30),
+            f"POST comment on PR #{pr_number} in {repository}",
+        )
         response.raise_for_status()
 
         logger.info(f"Posted comment to PR #{pr_number} in {repository}")
@@ -325,7 +359,10 @@ def patch_pr_comment(
     payload = {"body": body}
 
     try:
-        response = requests.patch(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.patch(url, headers=headers, json=payload, timeout=30),
+            f"PATCH comment {comment_id} in {repository}",
+        )
         response.raise_for_status()
 
         logger.info(f"Updated comment {comment_id} in {repository}")
@@ -376,7 +413,10 @@ def post_pr_review_comment(
         "side": side,
     }
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.post(url, headers=headers, json=payload, timeout=30),
+            f"POST review comment on {path}:{line} in PR #{pr_number} ({repository})",
+        )
         response.raise_for_status()
         logger.info(
             f"Posted review comment on {path}:{line} in PR #{pr_number} ({repository})"
@@ -407,7 +447,10 @@ def patch_pr_review_comment(
     }
     payload = {"body": body}
     try:
-        response = requests.patch(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.patch(url, headers=headers, json=payload, timeout=30),
+            f"PATCH review comment {comment_id} in {repository}",
+        )
         response.raise_for_status()
         logger.info(f"Updated review comment {comment_id} in {repository}")
         return response.json()
@@ -435,7 +478,10 @@ def delete_pr_review_comment(
         "X-GitHub-Api-Version": "2022-11-28",
     }
     try:
-        response = requests.delete(url, headers=headers, timeout=30)
+        response = _github_send(
+            lambda: requests.delete(url, headers=headers, timeout=30),
+            f"DELETE review comment {comment_id} in {repository}",
+        )
         response.raise_for_status()
         logger.info(f"Deleted review comment {comment_id} in {repository}")
     except requests.exceptions.RequestException as e:
@@ -1220,7 +1266,10 @@ def _github_pr_head_sha(repository: str, pr_number: int, token: str) -> str:
         "Accept": "application/vnd.github.v3+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    response = requests.get(url, headers=headers, timeout=30)
+    response = _github_send(
+        lambda: requests.get(url, headers=headers, timeout=30),
+        f"GET head SHA of PR #{pr_number} in {repository}",
+    )
     response.raise_for_status()
     return response.json()["head"]["sha"]
 
@@ -1690,6 +1739,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     # Process each message
     for record in event.get("Records", []):
+        # Each record gets the full GitHub rate-limit sleep budget.
+        _github_retry_budget.reset()
         try:
             # Parse and validate job from SQS message
             message_body = json.loads(record["body"])

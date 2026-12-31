@@ -372,6 +372,169 @@ class TestPatchPrComment:
             )
 
 
+class TestGithubWriteRateLimitRetry:
+    """GitHub comment writes retry rate-limited 403/429, nothing else."""
+
+    @staticmethod
+    def _resp(status, text="", headers=None, json_body=None):
+        r = Mock()
+        r.status_code = status
+        r.text = text
+        r.headers = headers or {}
+        r.json.return_value = json_body or {}
+        if status >= 400:
+            r.raise_for_status.side_effect = (
+                handler_module.requests.exceptions.HTTPError(
+                    f"{status} Client Error: Forbidden"
+                )
+            )
+        else:
+            r.raise_for_status = Mock()
+        return r
+
+    @pytest.fixture(autouse=True)
+    def _fresh_budget(self):
+        handler_module._github_retry_budget.reset()
+        yield
+        handler_module._github_retry_budget.reset()
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_secondary_rate_limit_retries_then_posts(
+        self, mock_post, mock_sleep,
+    ):
+        mock_post.side_effect = [
+            self._resp(403, "You have exceeded a secondary rate limit",
+                       {"Retry-After": "7"}),
+            self._resp(201, json_body={"id": 9, "html_url": "u"}),
+        ]
+        out = post_pr_comment("owner/repo", 2, "body", "tok")
+        assert out["id"] == 9
+        assert mock_post.call_count == 2
+        mock_sleep.assert_called_once_with(7.0)
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_permissions_403_not_retried(self, mock_post, mock_sleep):
+        mock_post.return_value = self._resp(
+            403, "Resource not accessible by integration",
+            {"X-RateLimit-Remaining": "4321"},
+        )
+        with pytest.raises(Exception, match="GitHub API error: 403"):
+            post_pr_comment("owner/repo", 2, "body", "tok")
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_gives_up_after_three_attempts(self, mock_post, mock_sleep):
+        mock_post.return_value = self._resp(403, "Forbidden", {"Retry-After": "5"})
+        with pytest.raises(Exception, match="GitHub API error: 403"):
+            post_pr_comment("owner/repo", 2, "body", "tok")
+        assert mock_post.call_count == 3
+        assert mock_sleep.call_count == 2
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_reset_too_far_raises_without_sleep(
+        self, mock_post, mock_sleep,
+    ):
+        import time as _time
+        mock_post.return_value = self._resp(403, "Forbidden", {
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(int(_time.time()) + 3600),
+        })
+        with pytest.raises(Exception, match="GitHub API error"):
+            post_pr_comment("owner/repo", 2, "body", "tok")
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_review_comment_429_retried(self, mock_post, mock_sleep):
+        mock_post.side_effect = [
+            self._resp(429, "", {"Retry-After": "3"}),
+            self._resp(201, json_body={"id": 42}),
+        ]
+        out = handler_module.post_pr_review_comment(
+            "owner/repo", 7, "b", "tok", commit_id="s", path="a.py", line=1,
+        )
+        assert out == {"id": 42}
+        mock_sleep.assert_called_once_with(3.0)
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.patch')
+    def test_patch_comment_rate_limit_retried(self, mock_patch_req, mock_sleep):
+        mock_patch_req.side_effect = [
+            self._resp(403, "API rate limit exceeded", {"Retry-After": "2"}),
+            self._resp(200, json_body={"id": 456, "html_url": "u"}),
+        ]
+        out = handler_module.patch_pr_comment("owner/repo", 456, "b", "tok")
+        assert out["id"] == 456
+        mock_sleep.assert_called_once_with(2.0)
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.patch')
+    def test_patch_review_comment_rate_limit_retried(self, mock_patch_req, mock_sleep):
+        mock_patch_req.side_effect = [
+            self._resp(429, "", {"Retry-After": "1"}),
+            self._resp(200, json_body={"id": 42}),
+        ]
+        out = handler_module.patch_pr_review_comment("owner/repo", 42, "b", "tok")
+        assert out["id"] == 42
+        assert mock_patch_req.call_count == 2
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.delete')
+    def test_delete_review_comment_rate_limit_retried(self, mock_delete, mock_sleep):
+        mock_delete.side_effect = [
+            self._resp(429, "", {"Retry-After": "1"}),
+            self._resp(204),
+        ]
+        assert handler_module.delete_pr_review_comment("owner/repo", 42, "tok") is None
+        assert mock_delete.call_count == 2
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.get')
+    def test_head_sha_rate_limit_retried(self, mock_get, mock_sleep):
+        mock_get.side_effect = [
+            self._resp(429, "", {"Retry-After": "1"}),
+            self._resp(200, json_body={"head": {"sha": "abc"}}),
+        ]
+        assert handler_module._github_pr_head_sha("owner/repo", 7, "tok") == "abc"
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_budget_shared_across_calls(self, mock_post, mock_sleep):
+        # 2 x 60 s spends the whole 120 s per-record budget; the next
+        # rate-limited write gives up immediately instead of sleeping.
+        limited = self._resp(429, "", {"Retry-After": "60"})
+        mock_post.return_value = limited
+        with pytest.raises(Exception, match="GitHub API error"):
+            post_pr_comment("owner/repo", 2, "b", "tok")
+        assert mock_sleep.call_count == 2
+        with pytest.raises(Exception, match="GitHub API error"):
+            post_pr_comment("owner/repo", 2, "b", "tok")
+        assert mock_sleep.call_count == 2
+        assert mock_post.call_count == 4
+
+    @patch('process_pr_check_handler.process_check_job')
+    def test_handler_resets_budget_per_record(self, mock_process):
+        handler_module._github_retry_budget.take(100)
+        seen = []
+        mock_process.side_effect = (
+            lambda job: seen.append(handler_module._github_retry_budget.remaining_s)
+        )
+        body = json.dumps({
+            "checkType": "ADR_COMPLIANCE", "pr_number": 1,
+            "repository": "owner/repo", "changedFiles": ["a.py"],
+        })
+        handler_module.handler(
+            {"Records": [{"messageId": "m1", "body": body}]}, None,
+        )
+        assert seen == [handler_module._GITHUB_RETRY_BUDGET_S]
+
+
 class TestStoreCheckResult:
     """Test storing check results in DynamoDB."""
 

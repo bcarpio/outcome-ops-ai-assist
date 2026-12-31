@@ -196,3 +196,197 @@ class TestUrllibWrapper:
             except urllib.error.HTTPError as raised:
                 assert raised.code == 429
         assert m.call_count == 3
+
+
+def _resp(status, text="", headers=None):
+    r = MagicMock(status_code=status, text=text)
+    r.headers = headers if headers is not None else {}
+    return r
+
+
+class TestIsRateLimited:
+    def test_429_always(self):
+        mod = _load()
+        assert mod.is_rate_limited(429, "", {}) is True
+
+    def test_non_403_never(self):
+        mod = _load()
+        assert mod.is_rate_limited(500, "rate limit", {"Retry-After": "1"}) is False
+
+    def test_403_body_message(self):
+        mod = _load()
+        assert mod.is_rate_limited(
+            403, "You have exceeded a secondary rate limit", {},
+        ) is True
+
+    def test_403_retry_after_header_case_insensitive(self):
+        mod = _load()
+        assert mod.is_rate_limited(403, "Forbidden", {"retry-after": "5"}) is True
+
+    def test_403_remaining_zero(self):
+        mod = _load()
+        assert mod.is_rate_limited(
+            403, "Forbidden", {"X-RateLimit-Remaining": "0"},
+        ) is True
+
+    def test_plain_permissions_403(self):
+        mod = _load()
+        assert mod.is_rate_limited(
+            403, "Resource not accessible by integration",
+            {"X-RateLimit-Remaining": "4999"},
+        ) is False
+
+    def test_non_mapping_headers_ignored(self):
+        mod = _load()
+        assert mod.is_rate_limited(403, "Forbidden", object()) is False
+
+
+class TestRateLimitDelay:
+    def test_retry_after(self):
+        mod = _load()
+        assert mod._rate_limit_delay({"Retry-After": "7"}, 1) == 7.0
+
+    def test_bad_retry_after_falls_through_to_reset(self):
+        mod = _load()
+        with patch("shared.github_backoff.time.time", return_value=1000.0):
+            delay = mod._rate_limit_delay(
+                {"Retry-After": "soon", "X-RateLimit-Reset": "1012"}, 1,
+            )
+        assert delay == 12.0
+
+    def test_reset_in_past_is_zero(self):
+        mod = _load()
+        with patch("shared.github_backoff.time.time", return_value=2000.0):
+            assert mod._rate_limit_delay({"X-RateLimit-Reset": "1000"}, 1) == 0.0
+
+    def test_bad_reset_falls_back(self):
+        mod = _load()
+        assert mod._rate_limit_delay({"X-RateLimit-Reset": "x"}, 1) == 20.0
+
+    def test_fallback_doubles(self):
+        mod = _load()
+        assert mod._rate_limit_delay({}, 1) == 20.0
+        assert mod._rate_limit_delay({}, 2) == 40.0
+
+
+class TestRetryBudget:
+    def test_take_and_reset(self):
+        mod = _load()
+        b = mod.RetryBudget(10)
+        assert b.take(6) is True
+        assert b.take(6) is False
+        assert b.remaining_s == 4.0
+        b.reset()
+        assert b.remaining_s == 10.0
+
+
+class TestSendWithRateLimitRetry:
+    def test_success_no_retry(self):
+        mod = _load()
+        ok = _resp(201)
+        send = MagicMock(return_value=ok)
+        sleep = MagicMock()
+        assert mod.send_with_rate_limit_retry(send, label="x", sleep=sleep) is ok
+        assert send.call_count == 1
+        sleep.assert_not_called()
+
+    def test_non_int_status_returned_as_is(self):
+        mod = _load()
+        weird = MagicMock()
+        send = MagicMock(return_value=weird)
+        assert mod.send_with_rate_limit_retry(send, label="x") is weird
+        assert send.call_count == 1
+
+    def test_secondary_403_retries_with_retry_after(self):
+        mod = _load()
+        bad = _resp(403, "Forbidden", {"Retry-After": "7"})
+        ok = _resp(201)
+        send = MagicMock(side_effect=[bad, ok])
+        sleep = MagicMock()
+        log = MagicMock()
+        out = mod.send_with_rate_limit_retry(
+            send, label="POST c", sleep=sleep, log=log, log_prefix="[p]",
+        )
+        assert out is ok
+        sleep.assert_called_once_with(7.0)
+        assert log.warning.call_args.args[1] == "[p]"
+
+    def test_permissions_403_not_retried(self):
+        mod = _load()
+        bad = _resp(403, "Resource not accessible by integration")
+        send = MagicMock(return_value=bad)
+        sleep = MagicMock()
+        assert mod.send_with_rate_limit_retry(send, label="x", sleep=sleep) is bad
+        assert send.call_count == 1
+        sleep.assert_not_called()
+
+    def test_5xx_not_retried(self):
+        mod = _load()
+        bad = _resp(502)
+        send = MagicMock(return_value=bad)
+        assert mod.send_with_rate_limit_retry(send, label="x", sleep=MagicMock()) is bad
+        assert send.call_count == 1
+
+    def test_gives_up_after_max_attempts(self):
+        mod = _load()
+        bad = _resp(429, "", {"Retry-After": "1"})
+        send = MagicMock(return_value=bad)
+        sleep = MagicMock()
+        out = mod.send_with_rate_limit_retry(
+            send, label="x", max_attempts=3, sleep=sleep,
+        )
+        assert out is bad
+        assert send.call_count == 3
+        assert sleep.call_count == 2
+
+    def test_delay_over_cap_gives_up_without_sleep(self):
+        mod = _load()
+        bad = _resp(403, "", {"Retry-After": "3600"})
+        send = MagicMock(return_value=bad)
+        sleep = MagicMock()
+        out = mod.send_with_rate_limit_retry(
+            send, label="x", max_delay_s=60, sleep=sleep,
+        )
+        assert out is bad
+        assert send.call_count == 1
+        sleep.assert_not_called()
+
+    def test_budget_exhausted_gives_up(self):
+        mod = _load()
+        budget = mod.RetryBudget(10)
+        bad = _resp(429, "", {"Retry-After": "8"})
+        send = MagicMock(return_value=bad)
+        sleep = MagicMock()
+        out = mod.send_with_rate_limit_retry(
+            send, label="x", max_attempts=3, budget=budget, sleep=sleep,
+        )
+        assert out is bad
+        # First 8 s wait fits the 10 s budget, the second does not.
+        assert send.call_count == 2
+        sleep.assert_called_once_with(8.0)
+        assert budget.remaining_s == 2.0
+
+    def test_default_sleep_is_time_sleep(self):
+        mod = _load()
+        bad = _resp(429, "", {"Retry-After": "0"})
+        ok = _resp(200)
+        send = MagicMock(side_effect=[bad, ok])
+        with patch("shared.github_backoff.time.sleep") as ts:
+            assert mod.send_with_rate_limit_retry(send, label="x") is ok
+        ts.assert_called_once_with(0.0)
+
+    def test_send_exception_propagates(self):
+        mod = _load()
+        send = MagicMock(side_effect=RuntimeError("conn reset"))
+        try:
+            mod.send_with_rate_limit_retry(send, label="x")
+            assert False, "expected RuntimeError"
+        except RuntimeError:
+            pass
+        assert send.call_count == 1
+
+    def test_zero_attempts_sends_nothing(self):
+        mod = _load()
+        send = MagicMock()
+        assert mod.send_with_rate_limit_retry(send, label="x", max_attempts=0) is None
+        send.assert_not_called()
