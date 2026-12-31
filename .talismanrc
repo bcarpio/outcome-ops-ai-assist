@@ -25,16 +25,22 @@ allowed_patterns:
   # A git commit SHA cited in a doc, written as SHA `<40 hex>` or
   # HEAD `<40 hex>`. Narrow on purpose: a bare 40-hex string is still flagged.
   - '(SHA|HEAD) `[0-9a-f]{40}`'
+  # AWS's published documentation example access key pair (quoted in the
+  # PII redaction test plan). The EXAMPLE suffix marks them as AWS's own
+  # placeholders; real keys never carry it. The labelled forms come first so
+  # the key-name detector does not flag their labels; the bare values cover
+  # the places they are quoted in prose.
+  - 'AWS_ACCESS_KEY_ID: +(AKIAIOSFODNN7EXAMPLE|\[REDACTED:AWS_ACCESS_KEY\])'
+  - 'AWS_SECRET_ACCESS_KEY: +(wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY|\[REDACTED:AWS_SECRET_KEY\])'
+  - 'AWS keys: +\[REDACTED:AWS_ACCESS_KEY\]'
+  - 'AKIAIOSFODNN7EXAMPLE'
+  - 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'
   # Character-set literal in a key-format test.
   - 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_'
 fileignoreconfig:
   # This file: the allowlist patterns above are themselves fake-secret-shaped.
   - filename: .talismanrc
     ignore_detectors: [filecontent]
-  # AWS's published documentation example access key pair in the PII
-  # redaction test plan.
-  - filename: docs/pii-redaction-verification.md
-    checksum: 5e482ca819191e12424709d60bdf498bbb0896345dde5367d300030c1f24f574
   # Placeholder RSA key whose body is the literal string "fake".
   - filename: lambda/tests/unit/test_github_app.py
     checksum: 12113449f62a38effcdd8fcee1ee0c5b0a8255fd5eacfccb6b550f8a162587e8
