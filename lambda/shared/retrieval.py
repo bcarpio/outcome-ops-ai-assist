@@ -60,6 +60,25 @@ CODE_MAP_TYPES: Tuple[str, ...] = (
     "kubernetes-summary",
     "schemas-summary",
     "shared-summary",
+    # Every code-map backend's batch types must land in a lane, or the
+    # summaries are written but never retrieved (ADR-033). TypeScript:
+    "api-routes-summary",
+    "frontend-summary",
+    "config-summary",
+    "frontend-types-summary",
+    # React:
+    "components-summary",
+    "contexts-summary",
+    "hooks-summary",
+    "pages-summary",
+    "state-summary",
+    "storybook-summary",
+    "styles-summary",
+    "types-summary",
+    "utilities-summary",
+    # C# MVC subunits (ADR-014):
+    "csharp-controllers-summary",
+    "csharp-domain-summary",
 )
 
 DOC_TYPES: Tuple[str, ...] = (

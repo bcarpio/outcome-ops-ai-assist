@@ -34,36 +34,62 @@ The analyze-pr Lambda can be triggered in three ways:
 
 ## Check Types
 
-The Lambda determines which checks to run based on changed file patterns:
+The Lambda classifies every changed file on its own with the shared path-only
+classifier (`lambda/shared/source_files.py`, ADR-064) and queues each check
+that at least one file triggers. The classifier reads no file content. For
+each path it returns:
+
+- **Language**: Python, TypeScript, JavaScript, Java, Kotlin, Scala, C#, Go,
+  ABAP, Ruby, PHP, Rust, C, C++, Swift, shell, or an IaC language (Terraform,
+  CloudFormation, Kubernetes, Helm, Dockerfile).
+- **Kind**: `source`, `test`, `iac`, `docs`, `config`, `vendored` or `other`.
+  First match wins, in this order: `.outcomeops.yaml`
+  `code_generation.exclude_patterns` (forces `other`), vendored or generated
+  (`node_modules/`, `vendor/`, `dist/`, `build/`, `target/`, lock files,
+  generated stubs), tests, infrastructure as code, docs, config, source.
+- **Role** (source files only): `entry_point` or `module`. Entry points follow
+  each language's conventions, for example `lambda/<fn>/handler.py`,
+  `*Controller.java`, `*Controller.cs` and `Program.cs`, `cmd/<x>/main.go`,
+  `routes/` and `pages/api/` in TypeScript and JavaScript.
+
+A polyglot repo is classified file by file. `.outcomeops.yaml`
+`code_generation.backend` no longer decides which checks run (it is still
+logged). `code_generation.source_roots`, `code_generation.exclude_patterns`,
+`infrastructure.directory` and `infrastructure.tool` are passed to the
+classifier.
+
+| Check | Triggered by a changed file that is |
+|---|---|
+| ADR Compliance | source or IaC |
+| README Freshness | source or IaC (a docs-only change queues no check) |
+| Test Coverage | an entry point |
+| Breaking Changes | source or IaC, modified or removed |
+| Architectural Duplication | an entry point, added or modified |
+| License Compliance | a source-code or Markdown file by extension (below) |
+
+A check that is triggered but reads none of its files reports
+`NOT_EVALUATED` rather than PASS; see
+[Lambda: Process PR Check](lambda-process-pr-check.md#files-each-check-reads-adr-064).
 
 ### ADR Compliance
-**Triggered by:** Lambda handlers (`lambda/**/*.py`) or Terraform files (`terraform/**/*.tf`)
-
-**Purpose:** Verify architectural decisions are documented
-
-**Files checked:**
-- Lambda handlers (excludes test files)
-- Terraform infrastructure definitions
+**Purpose:** Judge changed source and IaC files against the standards
+retrieved from the knowledge base for each file's language and role.
 
 ### README Freshness
-**Triggered by:** Changes in `lambda/`, `terraform/`, or `docs/` directories
-
-**Purpose:** Ensure documentation stays up-to-date with code changes
+**Purpose:** Ensure documentation covers new entry points (in any language)
+and infrastructure changes.
 
 ### Test Coverage
-**Triggered by:** New Lambda handler files (`lambda/*/handler.py` with status `added`)
-
-**Purpose:** Verify new handlers have corresponding unit tests
+**Purpose:** Verify changed entry points have corresponding tests, using each
+file's own language conventions unless `.outcomeops.yaml` `testing` says
+otherwise.
 
 ### Breaking Changes
-**Triggered by:** Modified or removed Lambda handlers
-
-**Purpose:** Detect API contract changes that could break consumers
+**Purpose:** Detect contract changes that could break consumers (ADR-054).
 
 ### Architectural Duplication
-**Triggered by:** New or modified Lambda handlers
-
-**Purpose:** Identify duplicate patterns that could be abstracted
+**Purpose:** Identify existing code elsewhere that already does what a new or
+modified entry point does.
 
 ### License Compliance
 **Triggered by:** All source code files (.py, .js, .ts, .go, .java, .rb, .php, .rs, .c, .cpp, .h, .hpp, .scala, .kt, .swift, .cs, .sh, .bash, .md)
@@ -97,9 +123,19 @@ Check jobs are sent to SQS FIFO queue for async processing:
   "check_type": "ADR_COMPLIANCE",
   "pr_number": 123,
   "repository": "owner/repo",
-  "changed_files": ["lambda/new-handler/handler.py", "terraform/main.tf"]
+  "changed_files": ["lambda/new-handler/handler.py", "terraform/main.tf"],
+  "classifier_config": {
+    "source_roots": [],
+    "exclude_patterns": [],
+    "infra_dir": "terraform",
+    "infra_tool": "terraform"
+  }
 }
 ```
+
+`classifier_config` carries the repo's classifier settings from
+`.outcomeops.yaml` so process-pr-check classifies files the same way. It is
+optional: a job without it uses the defaults.
 
 **FIFO Attributes:**
 - **MessageGroupId**: `pr-{owner}-{repo}-{pr_number}` (ensures ordered processing per PR)

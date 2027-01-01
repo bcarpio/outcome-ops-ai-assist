@@ -25,7 +25,6 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Set
 from enum import Enum
@@ -39,6 +38,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from shared.audit import ADVANCED_PRICING, BASIC_PRICING
 from shared.audit_writer import ACTION_PR_ANALYZED, log_admin_action
 from shared import dual_write
+from shared.source_files import (
+    KIND_IAC,
+    KIND_SOURCE,
+    ClassifierConfig,
+    classify_file,
+    is_entry_point,
+    is_evaluable,
+)
 import yaml
 from botocore.exceptions import ClientError
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -203,6 +210,11 @@ class CheckJob(BaseModel):
     azure_devops_org: Optional[str] = Field(None, alias="org")
     azure_devops_project: Optional[str] = Field(None, alias="project")
     azure_devops_repo: Optional[str] = Field(None, alias="repo")
+
+    # ``shared.source_files.ClassifierConfig.to_dict()`` for the repo
+    # (ADR-064). Optional: absent means classifier defaults, so messages
+    # queued before this field existed still validate downstream.
+    classifier_config: Optional[Dict[str, Any]] = Field(None, alias="classifierConfig")
 
     class Config:
         populate_by_name = True
@@ -892,66 +904,11 @@ def _fetch_diffs_via_sha(
     return diffs, truncated
 
 
-@dataclass
-class BackendPatterns:
-    """File patterns for a specific backend type."""
-    source_dirs: List[str]  # Directories containing source code
-    source_extensions: List[str]  # File extensions for source code
-    test_dirs: List[str]  # Directories containing tests
-    test_patterns: List[str]  # Patterns for test files
-    config_files: List[str]  # Build/config files (pom.xml, package.json, etc.)
-    handler_patterns: List[str]  # Patterns for main entry points/handlers
-
-
-# Backend-specific file patterns
-BACKEND_PATTERNS: Dict[str, BackendPatterns] = {
-    "python": BackendPatterns(
-        source_dirs=["lambda/", "src/"],
-        source_extensions=[".py"],
-        test_dirs=["lambda/tests/", "tests/"],
-        test_patterns=["test_*.py", "*_test.py"],
-        config_files=["requirements.txt", "pyproject.toml", "setup.py"],
-        handler_patterns=["handler.py", "main.py", "app.py"],
-    ),
-    "java": BackendPatterns(
-        source_dirs=["src/main/java/"],
-        source_extensions=[".java"],
-        test_dirs=["src/test/java/"],
-        test_patterns=["*Tests.java", "*Test.java"],
-        config_files=["pom.xml", "build.gradle", "build.gradle.kts"],
-        handler_patterns=["*Controller.java", "*Application.java", "*Handler.java"],
-    ),
-    "typescript": BackendPatterns(
-        source_dirs=["src/", "lib/"],
-        source_extensions=[".ts", ".tsx"],
-        test_dirs=["test/", "tests/", "__tests__/"],
-        test_patterns=["*.spec.ts", "*.test.ts", "*.spec.tsx", "*.test.tsx"],
-        config_files=["package.json", "tsconfig.json"],
-        handler_patterns=["handler.ts", "index.ts", "main.ts", "app.ts"],
-    ),
-    "csharp": BackendPatterns(
-        # eShop and most .NET repos: services under src/<Project>/, tests under
-        # tests/<Project>.UnitTests/. `_matches_pattern` globs the basename.
-        source_dirs=["src/", "source/"],
-        source_extensions=[".cs"],
-        test_dirs=["tests/", "test/"],
-        test_patterns=["*Tests.cs", "*Test.cs"],
-        config_files=["*.csproj", "*.sln", "*.slnx", "Directory.Build.props"],
-        handler_patterns=["*Controller.cs", "*Api.cs", "Program.cs", "*Handler.cs"],
-    ),
-    "go": BackendPatterns(
-        # Go packages live anywhere in the tree (including the repo root), so the
-        # "" source-dir prefix matches every non-test path. Tests are *_test.go
-        # beside source (no test directory), handled via test_patterns rather
-        # than test_dirs.
-        source_dirs=[""],
-        source_extensions=[".go"],
-        test_dirs=[],
-        test_patterns=["*_test.go"],
-        config_files=["go.mod", "go.sum"],
-        handler_patterns=["main.go"],
-    ),
-}
+# Backend names ``.outcomeops.yaml code_generation.backend`` may declare. The
+# backend no longer gates PR-check triggers (ADR-064: every changed file is
+# classified on its own by ``shared.source_files``); it is kept for logging
+# and the audit record.
+KNOWN_BACKENDS = frozenset({"python", "java", "typescript", "csharp", "go"})
 
 
 def fetch_repo_config(repository: str, token: str, ref: str = "main") -> Optional[Dict[str, Any]]:
@@ -1008,7 +965,7 @@ def get_backend_from_config(config: Optional[Dict[str, Any]]) -> str:
         config: Parsed .outcomeops.yaml config dict
 
     Returns:
-        Backend type string ("python", "java", or "typescript"), defaults to "python"
+        Backend name from KNOWN_BACKENDS, defaults to "python"
     """
     if not config:
         return "python"
@@ -1018,7 +975,7 @@ def get_backend_from_config(config: Optional[Dict[str, Any]]) -> str:
 
     # Normalize backend name
     backend = backend.lower().strip()
-    if backend not in BACKEND_PATTERNS:
+    if backend not in KNOWN_BACKENDS:
         logger.warning(f"Unknown backend '{backend}', defaulting to python")
         return "python"
 
@@ -1033,81 +990,37 @@ def get_source_roots_from_config(config: Optional[Dict[str, Any]]) -> List[str]:
     return [str(r) for r in roots] if isinstance(roots, list) else []
 
 
-def _matches_pattern(filepath: str, pattern: str) -> bool:
-    """
-    Check if a filepath matches a glob-like pattern.
-
-    Supports simple patterns like:
-    - "*Controller.java" - ends with Controller.java
-    - "test_*.py" - starts with test_ and ends with .py
-    - "*.spec.ts" - ends with .spec.ts
-
-    Args:
-        filepath: File path to check
-        pattern: Glob-like pattern
-
-    Returns:
-        True if filepath matches pattern
-    """
-    import fnmatch
-    filename = filepath.split("/")[-1]
-    return fnmatch.fnmatch(filename, pattern)
-
-
-def _is_in_source_dir(filepath: str, patterns: BackendPatterns) -> bool:
-    """Check if file is in a source directory (not test directory)."""
-    # First check if it's in a test directory
-    for test_dir in patterns.test_dirs:
-        if filepath.startswith(test_dir):
-            return False
-
-    # Check if it's in a source directory
-    for source_dir in patterns.source_dirs:
-        if filepath.startswith(source_dir):
-            return True
-
-    return False
-
-
-def _is_test_file(filepath: str, patterns: BackendPatterns) -> bool:
-    """Check if file is a test file based on directory and pattern."""
-    # Check if in test directory
-    in_test_dir = any(filepath.startswith(test_dir) for test_dir in patterns.test_dirs)
-    if not in_test_dir:
-        return False
-
-    # Check if matches test pattern
-    return any(_matches_pattern(filepath, pattern) for pattern in patterns.test_patterns)
-
-
-def _is_handler_file(filepath: str, patterns: BackendPatterns) -> bool:
-    """Check if file is a handler/controller/entry point."""
-    return any(_matches_pattern(filepath, pattern) for pattern in patterns.handler_patterns)
-
-
 def parse_changed_files(
     files: List[GitHubFile],
     backend: str = "python",
     source_roots: Optional[List[str]] = None,
+    *,
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    Parse changed files and determine which checks to run based on backend type.
+    Parse changed files and determine which checks to run (ADR-064).
 
-    Uses backend-specific patterns from BACKEND_PATTERNS to identify:
-    - Source files (triggers ADR_COMPLIANCE)
-    - Test files (triggers TEST_COVERAGE)
-    - Handler/Controller files (triggers BREAKING_CHANGES, ARCHITECTURAL_DUPLICATION)
-    - Documentation changes (triggers README_FRESHNESS)
-    - All source code (triggers LICENSE_COMPLIANCE)
+    Each file is classified on its own by ``shared.source_files`` (path only,
+    no content fetched), so a polyglot repo, or a repo with no
+    ``.outcomeops.yaml``, triggers checks for every language it changes:
+
+    - ADR_COMPLIANCE: any source or infrastructure file.
+    - README_FRESHNESS: any source or infrastructure file. A docs-only change
+      has nothing new to document, so it does not trigger the check.
+    - TEST_COVERAGE: any source entry point (handler, controller, main).
+    - BREAKING_CHANGES: a modified or removed source or infrastructure file
+      (tests are excluded by kind; an added file has no prior consumers).
+    - ARCHITECTURAL_DUPLICATION: an added or modified source entry point.
+    - LICENSE_COMPLIANCE: any code or markdown file outside vendored dirs.
 
     Args:
         files: List of GitHubFile objects
-        backend: Backend type ("python", "java", or "typescript")
-        source_roots: Optional .outcomeops.yaml source_roots override. A repo not
-            laid out like the backend's defaults (e.g. a package at the repo root)
-            declares its roots; they are added to the backend's source_dirs so
-            file-scoping (and thus BREAKING_CHANGES dispatch) recognizes them --
-            the same override process-repo-summary honors for code-unit discovery.
+        backend: ``.outcomeops.yaml code_generation.backend``. Logged for
+            context only; it no longer gates which checks are triggered.
+        source_roots: Legacy ``code_generation.source_roots`` override, used
+            only when ``classifier_config`` carries no source roots of its own.
+        classifier_config: ``ClassifierConfig.to_dict()`` for the repo
+            (None means classifier defaults).
 
     Returns:
         Dict with "changed_files" list and "checks_to_run" list
@@ -1115,14 +1028,15 @@ def parse_changed_files(
     changed_files = [f.filename for f in files]
     checks_to_run: Set[CheckType] = set()
 
-    # Get patterns for this backend
-    patterns = BACKEND_PATTERNS.get(backend, BACKEND_PATTERNS["python"])
-    if source_roots:
-        extra_dirs = [r if r.endswith("/") else r + "/" for r in source_roots if r]
-        patterns = replace(
-            patterns, source_dirs=list(patterns.source_dirs) + extra_dirs
+    cfg = ClassifierConfig.from_dict(classifier_config)
+    if source_roots and not cfg.source_roots:
+        cfg = ClassifierConfig.from_dict(
+            {**cfg.to_dict(), "source_roots": [r for r in source_roots if r]}
         )
-    logger.info(f"Using {backend} backend patterns for file analysis")
+    logger.info(
+        f"[analyze-pr] Classifying {len(files)} changed files per file "
+        f"(configured backend: {backend})"
+    )
 
     # Source code extensions for license checking (all supported languages)
     source_extensions = {
@@ -1134,66 +1048,31 @@ def parse_changed_files(
     for file in files:
         filepath = file.filename
         status = file.status
+        cf = classify_file(filepath, cfg)
+        is_code = cf.kind in (KIND_SOURCE, KIND_IAC)
 
-        # Check file extension matches backend
-        has_backend_extension = any(filepath.endswith(ext) for ext in patterns.source_extensions)
-
-        # ADR Compliance: Source files in source directories (not tests)
-        if has_backend_extension and _is_in_source_dir(filepath, patterns):
-            # Exclude common non-source paths
-            exclude_patterns = ["__pycache__", ".pyc", "/node_modules/", "/dist/", "/build/"]
-            if not any(excl in filepath for excl in exclude_patterns):
-                checks_to_run.add(CheckType.ADR_COMPLIANCE)
-                logger.debug(f"ADR_COMPLIANCE triggered by: {filepath}")
-
-        # ADR Compliance: Terraform files (always check)
-        if filepath.startswith("terraform/") and filepath.endswith(".tf"):
+        if is_evaluable(cf):
             checks_to_run.add(CheckType.ADR_COMPLIANCE)
+            logger.debug(f"[analyze-pr] ADR_COMPLIANCE triggered by: {filepath}")
 
-        # README Freshness: Source/Terraform/docs changes
-        triggers_readme = (
-            any(filepath.startswith(src_dir) for src_dir in patterns.source_dirs) or
-            filepath.startswith("terraform/") or
-            filepath.startswith("docs/")
-        )
-        if triggers_readme:
+        if cf.kind in (KIND_SOURCE, KIND_IAC):
             checks_to_run.add(CheckType.README_FRESHNESS)
 
-        # Test Coverage: Handler/Controller files need tests
-        if has_backend_extension and _is_handler_file(filepath, patterns):
-            if _is_in_source_dir(filepath, patterns):
-                checks_to_run.add(CheckType.TEST_COVERAGE)
-                logger.debug(f"TEST_COVERAGE triggered by: {filepath}")
+        if is_entry_point(cf):
+            checks_to_run.add(CheckType.TEST_COVERAGE)
+            logger.debug(f"[analyze-pr] TEST_COVERAGE triggered by: {filepath}")
 
-        # Breaking Changes: any source-dir code modification.
-        # Plane-1 (ADR-054/ADR-055) resolves cross-module/cross-file symbol
-        # consumers via the symbol graph, so a breaking edit can live in any
-        # source module (e.g. a shared/ helper), not only a handler entrypoint.
-        # Dispatch therefore mirrors the plane-1 file scope -- any modified or
-        # removed source-dir file of this backend, excluding tests -- rather
-        # than the legacy handler-only gate. Non-handler PRs incur only the
-        # cheap symbol-graph (DDB) path; the Bedrock heuristic keys off the
-        # handler-scoped relevant_files set and stays dormant for them.
-        if has_backend_extension and _is_in_source_dir(filepath, patterns):
-            # Exclude tests both by path (`/tests/`) and by the backend's test
-            # filename patterns -- covers languages like Go whose tests
-            # (`*_test.go`) sit beside source with no test directory.
-            is_test_named = any(
-                _matches_pattern(filepath, tp) for tp in patterns.test_patterns
-            )
-            if (
-                status in ["modified", "removed"]
-                and "/tests/" not in filepath
-                and not is_test_named
-            ):
-                checks_to_run.add(CheckType.BREAKING_CHANGES)
-                logger.debug(f"BREAKING_CHANGES triggered by: {filepath}")
+        # Breaking Changes: any modified/removed source or IaC file. Plane-1
+        # (ADR-054/ADR-055) resolves cross-module consumers via the symbol
+        # graph, so a breaking edit can live in any module, not only an entry
+        # point. Added files have no prior consumers to break.
+        if is_code and status in ("modified", "removed"):
+            checks_to_run.add(CheckType.BREAKING_CHANGES)
+            logger.debug(f"[analyze-pr] BREAKING_CHANGES triggered by: {filepath}")
 
-        # Architectural Duplication: New or modified handlers/controllers
-        if has_backend_extension and _is_handler_file(filepath, patterns):
-            if status in ["added", "modified"]:
-                checks_to_run.add(CheckType.ARCHITECTURAL_DUPLICATION)
-                logger.debug(f"ARCHITECTURAL_DUPLICATION triggered by: {filepath}")
+        if is_entry_point(cf) and status in ("added", "modified"):
+            checks_to_run.add(CheckType.ARCHITECTURAL_DUPLICATION)
+            logger.debug(f"[analyze-pr] ARCHITECTURAL_DUPLICATION triggered by: {filepath}")
 
         # License Compliance: All source code files
         # Skip generated files and dependencies
@@ -1203,7 +1082,7 @@ def parse_changed_files(
         if not is_skippable and any(filepath.endswith(ext) for ext in source_extensions):
             checks_to_run.add(CheckType.LICENSE_COMPLIANCE)
 
-    logger.info(f"Checks to run for {backend} backend: {[c.value for c in checks_to_run]}")
+    logger.info(f"[analyze-pr] Checks to run: {[c.value for c in checks_to_run]}")
 
     return {
         "changed_files": changed_files,
@@ -1245,6 +1124,7 @@ def queue_check_jobs(
     ado_project: Optional[str] = None,
     ado_repo: Optional[str] = None,
     head_sha: str = "",
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> int:
     """
     Queue check jobs to SQS FIFO queue for async processing.
@@ -1261,6 +1141,9 @@ def queue_check_jobs(
         head_sha: PR head commit. Keys the SQS dedup id so a new commit
             always queues fresh jobs; without it (empty) every call gets a
             unique id and nothing is coalesced.
+        classifier_config: ``ClassifierConfig.to_dict()`` for the repo, set
+            on every job so process-pr-check classifies files the same way
+            (ADR-064). None means classifier defaults.
 
     Returns:
         Number of jobs queued
@@ -1285,6 +1168,7 @@ def queue_check_jobs(
             pr_number=pr_number,
             repository=repository,
             changed_files=changed_files,
+            classifier_config=classifier_config,
         )
         if provider == "azure_devops":
             # Embed ADO context so process-pr-check.CheckJob's
@@ -1382,15 +1266,15 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         repo_config = fetch_repo_config(request.repository, token, ref=base_ref)
         backend = get_backend_from_config(repo_config)
         logger.info(f"Detected backend type: {backend}")
+        classifier_config = ClassifierConfig.from_repo_config(repo_config).to_dict()
 
         # Fetch PR file changes
         files = fetch_pr_files(request.repository, request.pr_number, token)
 
         # Parse changed files and determine checks based on backend
         parse_result = parse_changed_files(
-        files, backend=backend,
-        source_roots=get_source_roots_from_config(repo_config),
-    )
+            files, backend=backend, classifier_config=classifier_config,
+        )
         changed_files = parse_result["changed_files"]
         checks_to_run = parse_result["checks_to_run"]
 
@@ -1479,6 +1363,7 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         jobs_queued = queue_check_jobs(
             request.repository, request.pr_number, checks_to_run, changed_files,
             head_sha=gh_head_sha,
+            classifier_config=classifier_config,
         )
 
         response = AnalyzePrResponse(
@@ -1661,6 +1546,7 @@ def _handle_azure_devops(
 
     backend = get_backend_from_config(repo_config)
     logger.info(f"[analyze-pr.ado] Detected backend type: {backend}")
+    classifier_config = ClassifierConfig.from_repo_config(repo_config).to_dict()
 
     # ADO's fetch_pr_metadata returns a plain list of changed-file
     # paths + a per-path status map (translated from ADO's changeType
@@ -1679,8 +1565,7 @@ def _handle_azure_devops(
     ]
 
     parse_result = parse_changed_files(
-        files, backend=backend,
-        source_roots=get_source_roots_from_config(repo_config),
+        files, backend=backend, classifier_config=classifier_config,
     )
     changed_files = parse_result["changed_files"]
     checks_to_run = parse_result["checks_to_run"]
@@ -1766,6 +1651,7 @@ def _handle_azure_devops(
         ado_project=ado_project,
         ado_repo=ado_repo,
         head_sha=pr_meta.head_sha,
+        classifier_config=classifier_config,
     )
 
     logger.info(
@@ -1854,6 +1740,7 @@ def _handle_gitlab(
 
     backend = get_backend_from_config(repo_config)
     logger.info(f"[analyze-pr.gitlab] Detected backend type: {backend}")
+    classifier_config = ClassifierConfig.from_repo_config(repo_config).to_dict()
 
     # GitLab's diffs endpoint carries explicit change-type booleans,
     # already translated to GitHub status vocab by the shared shim.
@@ -1869,8 +1756,7 @@ def _handle_gitlab(
     ]
 
     parse_result = parse_changed_files(
-        files, backend=backend,
-        source_roots=get_source_roots_from_config(repo_config),
+        files, backend=backend, classifier_config=classifier_config,
     )
     changed_files = parse_result["changed_files"]
     checks_to_run = parse_result["checks_to_run"]
@@ -1950,6 +1836,7 @@ def _handle_gitlab(
         provider="gitlab",
         connection_id=connection_id,
         head_sha=pr_meta.head_sha,
+        classifier_config=classifier_config,
     )
 
     logger.info(

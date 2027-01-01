@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set, Tuple
 from enum import Enum
@@ -31,9 +32,11 @@ from pydantic import BaseModel, Field, field_validator
 # terraform source_path (see lambda-pr-analysis.tf).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shared import dual_write  # noqa: E402
+from shared import github_backoff  # noqa: E402
 
 if TYPE_CHECKING:  # pragma: no cover
     from shared.pr_diff import ChangeBlock, FileDiffInfo  # noqa: F401
+    from shared.source_files import ClassifierConfig  # noqa: F401
 
 # Import check handlers
 from check_handlers import (
@@ -135,22 +138,30 @@ class CheckStatus(str, Enum):
     PASS = "PASS"
     WARN = "WARN"
     FAIL = "FAIL"
+    # The check was triggered but read none of the files it was triggered
+    # for (ADR-064): every file was over the cap, had no standards, had no
+    # diff, or failed analysis. Never collapsed into PASS.
+    NOT_EVALUATED = "NOT_EVALUATED"
 
 
 class CheckJob(BaseModel):
     """Check job schema (from SQS message).
 
-    ``provider`` defaults to ``"github"`` so existing
-    GitHub-only PR-check messages continue to work unchanged. When
-    ``provider == "azure_devops"``, the comment-post path uses ADO
-    REST + the customer's connection-id-driven OAuth token. The
-    underlying check execution (ADR_COMPLIANCE, README_FRESHNESS,
-    etc.) is still GitHub-only in this release; ADO PR-check jobs
-    short-circuit to a stub PASS so the customer's pipeline gets
-    a successful round-trip + a transparent "not yet implemented
-    for ADO" comment instead of a silent failure. Surface checks
-    against ADO source require a separate provider-aware refactor
-    of the check_handlers/ subpackage.
+    ``provider`` defaults to ``"github"`` so messages without the field
+    continue to work unchanged. Every check runs for all three providers
+    (``github``, ``azure_devops``, ``gitlab``): ``run_check`` forwards the
+    provider and its context fields to the check handler, which fetches
+    PR files, diffs and source through that provider's API, and the
+    summary comment is posted (or updated in place) through the same
+    provider: an ADO PR thread via the connection's OAuth token, a GitLab
+    MR note, or a GitHub issue comment. No provider is stubbed.
+
+    ``classifier_config`` is the repo's ``ClassifierConfig.to_dict()``
+    (``shared.source_files``, ADR-064), built by analyze-pr from the
+    repo's ``.outcomeops.yaml``. analyze-pr serializes field names, so the
+    body key is ``classifier_config``; the ``classifierConfig`` alias is
+    accepted too. Absent (including messages queued before the field
+    existed) means classifier defaults.
     """
     check_type: CheckType = Field(..., alias="checkType")
     pr_number: int = Field(..., alias="pr_number", gt=0)
@@ -166,6 +177,9 @@ class CheckJob(BaseModel):
     azure_devops_org: Optional[str] = Field(None, alias="org")
     azure_devops_project: Optional[str] = Field(None, alias="project")
     azure_devops_repo: Optional[str] = Field(None, alias="repo")
+
+    # Per-repo file-classifier settings; None means defaults.
+    classifier_config: Optional[Dict[str, Any]] = Field(None, alias="classifierConfig")
 
     class Config:
         populate_by_name = True
@@ -241,6 +255,35 @@ def get_github_token() -> str:
         raise
 
 
+# GitHub write retry on rate limits. Nine PRs analyzed at once tripped
+# GitHub's secondary rate limit (403 + Retry-After) on comment POSTs; the
+# exception re-queued the SQS message and the whole check, Bedrock calls
+# included, re-ran 12 minutes later. Retry only rate-limited responses (429,
+# or a 403 with a rate-limit signal); a permissions 403 and every other error
+# fail exactly as before. Bounds: 3 attempts per call, at most 60 s per
+# sleep, and 120 s of sleep per SQS record across all writes, well inside the
+# 600 s Lambda timeout.
+_GITHUB_RETRY_MAX_ATTEMPTS = 3
+_GITHUB_RETRY_MAX_DELAY_S = 60.0
+_GITHUB_RETRY_BUDGET_S = 120.0
+_github_retry_budget = github_backoff.RetryBudget(_GITHUB_RETRY_BUDGET_S)
+_sleep = time.sleep  # patched in tests
+
+
+def _github_send(send, label: str):
+    """Run one GitHub request through the rate-limit retry wrapper."""
+    return github_backoff.send_with_rate_limit_retry(
+        send,
+        label=label,
+        max_attempts=_GITHUB_RETRY_MAX_ATTEMPTS,
+        max_delay_s=_GITHUB_RETRY_MAX_DELAY_S,
+        budget=_github_retry_budget,
+        sleep=_sleep,
+        log=logger,
+        log_prefix="[github-retry]",
+    )
+
+
 def post_pr_comment(repository: str, pr_number: int, body: str, token: str) -> Dict[str, Any]:
     """
     Post a comment to the PR via GitHub API.
@@ -269,7 +312,10 @@ def post_pr_comment(repository: str, pr_number: int, body: str, token: str) -> D
     payload = {"body": body}
 
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.post(url, headers=headers, json=payload, timeout=30),
+            f"POST comment on PR #{pr_number} in {repository}",
+        )
         response.raise_for_status()
 
         logger.info(f"Posted comment to PR #{pr_number} in {repository}")
@@ -313,7 +359,10 @@ def patch_pr_comment(
     payload = {"body": body}
 
     try:
-        response = requests.patch(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.patch(url, headers=headers, json=payload, timeout=30),
+            f"PATCH comment {comment_id} in {repository}",
+        )
         response.raise_for_status()
 
         logger.info(f"Updated comment {comment_id} in {repository}")
@@ -364,7 +413,10 @@ def post_pr_review_comment(
         "side": side,
     }
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.post(url, headers=headers, json=payload, timeout=30),
+            f"POST review comment on {path}:{line} in PR #{pr_number} ({repository})",
+        )
         response.raise_for_status()
         logger.info(
             f"Posted review comment on {path}:{line} in PR #{pr_number} ({repository})"
@@ -395,7 +447,10 @@ def patch_pr_review_comment(
     }
     payload = {"body": body}
     try:
-        response = requests.patch(url, headers=headers, json=payload, timeout=30)
+        response = _github_send(
+            lambda: requests.patch(url, headers=headers, json=payload, timeout=30),
+            f"PATCH review comment {comment_id} in {repository}",
+        )
         response.raise_for_status()
         logger.info(f"Updated review comment {comment_id} in {repository}")
         return response.json()
@@ -423,7 +478,10 @@ def delete_pr_review_comment(
         "X-GitHub-Api-Version": "2022-11-28",
     }
     try:
-        response = requests.delete(url, headers=headers, timeout=30)
+        response = _github_send(
+            lambda: requests.delete(url, headers=headers, timeout=30),
+            f"DELETE review comment {comment_id} in {repository}",
+        )
         response.raise_for_status()
         logger.info(f"Deleted review comment {comment_id} in {repository}")
     except requests.exceptions.RequestException as e:
@@ -858,12 +916,11 @@ def run_check(
     Route to appropriate check handler based on check type.
 
     Provider-aware: forwards ``provider`` + ADO context fields from the
-    CheckJob to each handler. Today every handler still raises
-    ``NotImplementedError`` for non-github providers (see the widened
-    signatures in ``check_handlers/*.py``), so callers reaching this
-    function with an ADO job hit a loud failure. The
-    ``process_check_job`` short-circuit above prevents that from
-    happening in production until removes it.
+    CheckJob to each handler; every handler supports ``github``,
+    ``azure_devops`` and ``gitlab`` and raises ``NotImplementedError``
+    only for an unknown provider. The five file-classifying checks also
+    get ``classifier_config`` (ADR-064); LICENSE_COMPLIANCE does not
+    classify files and does not take it.
 
     Args:
         job: CheckJob with check type and PR metadata
@@ -899,6 +956,7 @@ def run_check(
             changed_files=job.changed_files,
             query_kb_lambda_name=QUERY_KB_LAMBDA_NAME,
             github_token_param=github_token_param,
+            classifier_config=job.classifier_config,
             **provider_kwargs,
         )
 
@@ -910,6 +968,7 @@ def run_check(
             changed_files=job.changed_files,
             github_token_param=github_token_param,
             new_files=new_files,
+            classifier_config=job.classifier_config,
             **provider_kwargs,
         )
 
@@ -922,6 +981,7 @@ def run_check(
             github_token_param=github_token_param,
             query_kb_lambda_name=QUERY_KB_LAMBDA_NAME,
             anchors=anchors,
+            classifier_config=job.classifier_config,
             **provider_kwargs,
         )
 
@@ -935,6 +995,7 @@ def run_check(
             anchors=anchors,
             change_blocks=change_blocks,
             head_texts=head_texts,
+            classifier_config=job.classifier_config,
             **provider_kwargs,
         )
 
@@ -947,6 +1008,7 @@ def run_check(
             query_kb_lambda_name=QUERY_KB_LAMBDA_NAME,
             github_token_param=github_token_param,
             anchors=anchors,
+            classifier_config=job.classifier_config,
             **provider_kwargs,
         )
 
@@ -992,6 +1054,7 @@ def format_check_comment(result: CheckResult, usage: UsageTracker | None = None)
         CheckStatus.PASS: "✅",       # ✅
         CheckStatus.WARN: "⚠️", # ⚠️ (warning sign + emoji variation)
         CheckStatus.FAIL: "❌",       # ❌
+        CheckStatus.NOT_EVALUATED: "ℹ️",  # information source + emoji variation
     }[result.status]
 
     check_name = result.check_type.value.replace("_", " ")
@@ -1161,10 +1224,15 @@ def _compute_breaking_changes_inputs(
     )
 
 
-def _is_readme_handler_file(path: str) -> bool:
-    """Same filter README_FRESHNESS applies: ``lambda/*/handler.py`` outside tests."""
-    return (path.startswith("lambda/") and path.endswith("/handler.py")
-            and "/tests/" not in path)
+def _is_readme_handler_file(path: str, cfg: "ClassifierConfig") -> bool:
+    """Same filter README_FRESHNESS applies: a source entry point in any language.
+
+    Path-only classification (ADR-064), so a Java controller, a Go
+    ``cmd/<x>/main.go`` or an ASP.NET ``Program.cs`` counts the same as a
+    Python Lambda handler; tests, vendored and generated files never do.
+    """
+    from shared.source_files import classify_file, is_entry_point
+    return is_entry_point(classify_file(path, cfg))
 
 
 def _compute_new_handler_files(job: CheckJob) -> Optional[Set[str]]:
@@ -1175,7 +1243,9 @@ def _compute_new_handler_files(job: CheckJob) -> Optional[Set[str]]:
     no handler file changed, and ``None`` on failure (newness unknown; the
     check falls back to its pre-newness behavior).
     """
-    handler_files = [f for f in job.changed_files if _is_readme_handler_file(f)]
+    from shared.source_files import ClassifierConfig
+    cfg = ClassifierConfig.from_dict(job.classifier_config)
+    handler_files = [f for f in job.changed_files if _is_readme_handler_file(f, cfg)]
     if not handler_files:
         return set()
     try:
@@ -1196,7 +1266,10 @@ def _github_pr_head_sha(repository: str, pr_number: int, token: str) -> str:
         "Accept": "application/vnd.github.v3+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
-    response = requests.get(url, headers=headers, timeout=30)
+    response = _github_send(
+        lambda: requests.get(url, headers=headers, timeout=30),
+        f"GET head SHA of PR #{pr_number} in {repository}",
+    )
     response.raise_for_status()
     return response.json()["head"]["sha"]
 
@@ -1486,11 +1559,9 @@ def process_check_job(job: CheckJob) -> CheckResult:
         job.check_type.value, job.pr_number, job.provider,
     )
 
-    # All 6 check handlers accept ``provider=azure_devops`` and dispatch
-    # source-fetching accordingly. The -era short-circuit that stubbed
-    # ADO to a PASS with a "not yet implemented" comment was removed
-    # in ; ADO jobs now run the same check pipeline GitHub
-    # jobs do.
+    # All 6 check handlers accept every provider (github, azure_devops,
+    # gitlab) and dispatch source-fetching accordingly; there is no
+    # provider short-circuit.
     # File-level checks can anchor inline findings only if given an
     # added-line map; compute it provider-aware for just those checks (other
     # checks don't need it and skip the fetch). BREAKING_CHANGES also needs
@@ -1668,6 +1739,8 @@ def handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
 
     # Process each message
     for record in event.get("Records", []):
+        # Each record gets the full GitHub rate-limit sleep budget.
+        _github_retry_budget.reset()
         try:
             # Parse and validate job from SQS message
             message_body = json.loads(record["body"])

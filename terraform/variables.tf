@@ -913,6 +913,16 @@ variable "pr_check_max_concurrency" {
   default     = 20
 }
 
+variable "pr_check_max_files_per_check" {
+  description = "Maximum changed files one PR check reads and sends to the model (ADR compliance, architectural duplication). Files past the limit are listed as not evaluated in the check result. Bounds Bedrock cost per PR."
+  type        = number
+  default     = 25
+  validation {
+    condition     = var.pr_check_max_files_per_check >= 1
+    error_message = "pr_check_max_files_per_check must be at least 1."
+  }
+}
+
 variable "chat_reserved_concurrency" {
   description = "Reserved concurrent executions for the chat Lambda. Null = shared account pool (sandbox default). Set to e.g. 100 in enterprise deploys so interactive chat never contends with batch jobs for account concurrency."
   type        = number

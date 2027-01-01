@@ -434,24 +434,28 @@ class TestChangeBlocks:
     def test_replacement_gives_removed_base_line_and_head_anchor(self):
         blocks = self._blocks(b"a\nb\nc\n", b"a\nB\nc\n")
         assert blocks == [pr_diff.ChangeBlock(
-            removed_base_lines=(2,), insert_after_base_line=None, head_anchor=2)]
+            removed_base_lines=(2,), insert_after_base_line=None, head_anchor=2,
+            head_last_added=2)]
 
     def test_pure_insertion_inside_body_anchors_after_previous_base_line(self):
         before = b"def f():\n    x = 1\n    return x\n"
         after = b"def f():\n    x = 1\n    y = 2\n    z = 3\n    return x\n"
         blocks = self._blocks(before, after)
         assert blocks == [pr_diff.ChangeBlock(
-            removed_base_lines=(), insert_after_base_line=2, head_anchor=3)]
+            removed_base_lines=(), insert_after_base_line=2, head_anchor=3,
+            head_last_added=4)]
 
     def test_insertion_at_top_of_file_gives_zero(self):
         blocks = self._blocks(b"a\nb\n", b"NEW\na\nb\n")
         assert blocks == [pr_diff.ChangeBlock(
-            removed_base_lines=(), insert_after_base_line=0, head_anchor=1)]
+            removed_base_lines=(), insert_after_base_line=0, head_anchor=1,
+            head_last_added=1)]
 
     def test_new_file_is_single_insertion_at_zero(self):
         blocks = self._blocks(None, b"one\ntwo\n")
         assert blocks == [pr_diff.ChangeBlock(
-            removed_base_lines=(), insert_after_base_line=0, head_anchor=1)]
+            removed_base_lines=(), insert_after_base_line=0, head_anchor=1,
+            head_last_added=2)]
 
     def test_deletion_only_run_has_no_head_anchor(self):
         blocks = self._blocks(b"a\nb\nc\nd\n", b"a\nd\n")
@@ -466,8 +470,8 @@ class TestChangeBlocks:
     def test_two_runs_separated_by_context_in_one_hunk(self):
         blocks = self._blocks(b"a\nb\nc\nd\ne\n", b"a\nB\nc\nD\ne\n")
         assert blocks == [
-            pr_diff.ChangeBlock((2,), None, 2),
-            pr_diff.ChangeBlock((4,), None, 4),
+            pr_diff.ChangeBlock((2,), None, 2, 2),
+            pr_diff.ChangeBlock((4,), None, 4, 4),
         ]
 
     def test_multiple_hunks_keep_counters_right(self):
@@ -478,8 +482,8 @@ class TestChangeBlocks:
         diff = pr_diff.compute_file_diff(before, "".join(after_lines).encode(), "f.py")
         assert diff.count("\n@@") == 2  # really two hunks
         assert pr_diff.change_blocks(diff) == [
-            pr_diff.ChangeBlock((), 2, 3),
-            pr_diff.ChangeBlock((25,), None, 26),
+            pr_diff.ChangeBlock((), 2, 3, 3),
+            pr_diff.ChangeBlock((25,), None, 26, 26),
         ]
 
     def test_head_anchor_is_always_an_added_line(self):
@@ -501,7 +505,7 @@ class TestChangeBlocks:
             "+B",
             "\\ No newline at end of file",
         ])
-        assert pr_diff.change_blocks(diff) == [pr_diff.ChangeBlock((2,), None, 2)]
+        assert pr_diff.change_blocks(diff) == [pr_diff.ChangeBlock((2,), None, 2, 2)]
 
     def test_body_line_starting_with_dashes_is_counted(self):
         # A removed line whose content is "-- x" renders as "--- x"; hunk
@@ -512,7 +516,7 @@ class TestChangeBlocks:
             "--- sql comment",
             "+++ new",
         ])
-        assert pr_diff.change_blocks(diff) == [pr_diff.ChangeBlock((2,), None, 2)]
+        assert pr_diff.change_blocks(diff) == [pr_diff.ChangeBlock((2,), None, 2, 2)]
 
     def test_malformed_header_and_garbage_line_no_crash(self):
         diff = "\n".join([
@@ -525,8 +529,20 @@ class TestChangeBlocks:
         ])
         assert pr_diff.change_blocks(diff) == [
             pr_diff.ChangeBlock((1,), None, None),
-            pr_diff.ChangeBlock((), 1, 1),
+            pr_diff.ChangeBlock((), 1, 1, 1),
         ]
+
+    def test_head_last_added_spans_the_inserted_run(self):
+        """A pure insertion's HEAD span is head_anchor..head_last_added, so a
+        check can read exactly the inserted lines (ADR-054)."""
+        before = b"def f():\n    return 1\n"
+        after = b"def f():\n    return 1\n\ndef g():\n    return 2\n"
+        blocks = self._blocks(before, after)
+        assert blocks == [pr_diff.ChangeBlock((), 2, 3, 5)]
+
+    def test_replacement_span_covers_every_added_line(self):
+        blocks = self._blocks(b"a\nb\nc\n", b"a\nX\nY\nZ\nc\n")
+        assert blocks == [pr_diff.ChangeBlock((2,), None, 2, 4)]
 
     def test_empty_and_stub_diffs_have_no_blocks(self):
         assert pr_diff.change_blocks("") == []
@@ -553,7 +569,7 @@ class TestDiffInfoByFile:
         info = out["new.py"]
         assert info.is_new is True
         assert info.added_lines == [1, 2]
-        assert info.blocks == [pr_diff.ChangeBlock((), 0, 1)]
+        assert info.blocks == [pr_diff.ChangeBlock((), 0, 1, 2)]
 
     def test_modified_file_is_not_new(self):
         def fake(provider, path, sha, **kwargs):
@@ -562,7 +578,7 @@ class TestDiffInfoByFile:
             out = pr_diff.diff_info_by_file(
                 "github", "owner/repo", "base", "head", ["f.py"], github_token="ghp")
         assert out["f.py"] == pr_diff.FileDiffInfo(
-            added_lines=[2], blocks=[pr_diff.ChangeBlock((2,), None, 2)], is_new=False,
+            added_lines=[2], blocks=[pr_diff.ChangeBlock((2,), None, 2, 2)], is_new=False,
             head_text="a\nB\n")
 
     def test_deletion_only_file_present_with_no_added_lines(self):

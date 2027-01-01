@@ -372,6 +372,169 @@ class TestPatchPrComment:
             )
 
 
+class TestGithubWriteRateLimitRetry:
+    """GitHub comment writes retry rate-limited 403/429, nothing else."""
+
+    @staticmethod
+    def _resp(status, text="", headers=None, json_body=None):
+        r = Mock()
+        r.status_code = status
+        r.text = text
+        r.headers = headers or {}
+        r.json.return_value = json_body or {}
+        if status >= 400:
+            r.raise_for_status.side_effect = (
+                handler_module.requests.exceptions.HTTPError(
+                    f"{status} Client Error: Forbidden"
+                )
+            )
+        else:
+            r.raise_for_status = Mock()
+        return r
+
+    @pytest.fixture(autouse=True)
+    def _fresh_budget(self):
+        handler_module._github_retry_budget.reset()
+        yield
+        handler_module._github_retry_budget.reset()
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_secondary_rate_limit_retries_then_posts(
+        self, mock_post, mock_sleep,
+    ):
+        mock_post.side_effect = [
+            self._resp(403, "You have exceeded a secondary rate limit",
+                       {"Retry-After": "7"}),
+            self._resp(201, json_body={"id": 9, "html_url": "u"}),
+        ]
+        out = post_pr_comment("owner/repo", 2, "body", "tok")
+        assert out["id"] == 9
+        assert mock_post.call_count == 2
+        mock_sleep.assert_called_once_with(7.0)
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_permissions_403_not_retried(self, mock_post, mock_sleep):
+        mock_post.return_value = self._resp(
+            403, "Resource not accessible by integration",
+            {"X-RateLimit-Remaining": "4321"},
+        )
+        with pytest.raises(Exception, match="GitHub API error: 403"):
+            post_pr_comment("owner/repo", 2, "body", "tok")
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_gives_up_after_three_attempts(self, mock_post, mock_sleep):
+        mock_post.return_value = self._resp(403, "Forbidden", {"Retry-After": "5"})
+        with pytest.raises(Exception, match="GitHub API error: 403"):
+            post_pr_comment("owner/repo", 2, "body", "tok")
+        assert mock_post.call_count == 3
+        assert mock_sleep.call_count == 2
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_post_comment_reset_too_far_raises_without_sleep(
+        self, mock_post, mock_sleep,
+    ):
+        import time as _time
+        mock_post.return_value = self._resp(403, "Forbidden", {
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": str(int(_time.time()) + 3600),
+        })
+        with pytest.raises(Exception, match="GitHub API error"):
+            post_pr_comment("owner/repo", 2, "body", "tok")
+        assert mock_post.call_count == 1
+        mock_sleep.assert_not_called()
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_review_comment_429_retried(self, mock_post, mock_sleep):
+        mock_post.side_effect = [
+            self._resp(429, "", {"Retry-After": "3"}),
+            self._resp(201, json_body={"id": 42}),
+        ]
+        out = handler_module.post_pr_review_comment(
+            "owner/repo", 7, "b", "tok", commit_id="s", path="a.py", line=1,
+        )
+        assert out == {"id": 42}
+        mock_sleep.assert_called_once_with(3.0)
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.patch')
+    def test_patch_comment_rate_limit_retried(self, mock_patch_req, mock_sleep):
+        mock_patch_req.side_effect = [
+            self._resp(403, "API rate limit exceeded", {"Retry-After": "2"}),
+            self._resp(200, json_body={"id": 456, "html_url": "u"}),
+        ]
+        out = handler_module.patch_pr_comment("owner/repo", 456, "b", "tok")
+        assert out["id"] == 456
+        mock_sleep.assert_called_once_with(2.0)
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.patch')
+    def test_patch_review_comment_rate_limit_retried(self, mock_patch_req, mock_sleep):
+        mock_patch_req.side_effect = [
+            self._resp(429, "", {"Retry-After": "1"}),
+            self._resp(200, json_body={"id": 42}),
+        ]
+        out = handler_module.patch_pr_review_comment("owner/repo", 42, "b", "tok")
+        assert out["id"] == 42
+        assert mock_patch_req.call_count == 2
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.delete')
+    def test_delete_review_comment_rate_limit_retried(self, mock_delete, mock_sleep):
+        mock_delete.side_effect = [
+            self._resp(429, "", {"Retry-After": "1"}),
+            self._resp(204),
+        ]
+        assert handler_module.delete_pr_review_comment("owner/repo", 42, "tok") is None
+        assert mock_delete.call_count == 2
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.get')
+    def test_head_sha_rate_limit_retried(self, mock_get, mock_sleep):
+        mock_get.side_effect = [
+            self._resp(429, "", {"Retry-After": "1"}),
+            self._resp(200, json_body={"head": {"sha": "abc"}}),
+        ]
+        assert handler_module._github_pr_head_sha("owner/repo", 7, "tok") == "abc"
+
+    @patch('process_pr_check_handler._sleep')
+    @patch('process_pr_check_handler.requests.post')
+    def test_budget_shared_across_calls(self, mock_post, mock_sleep):
+        # 2 x 60 s spends the whole 120 s per-record budget; the next
+        # rate-limited write gives up immediately instead of sleeping.
+        limited = self._resp(429, "", {"Retry-After": "60"})
+        mock_post.return_value = limited
+        with pytest.raises(Exception, match="GitHub API error"):
+            post_pr_comment("owner/repo", 2, "b", "tok")
+        assert mock_sleep.call_count == 2
+        with pytest.raises(Exception, match="GitHub API error"):
+            post_pr_comment("owner/repo", 2, "b", "tok")
+        assert mock_sleep.call_count == 2
+        assert mock_post.call_count == 4
+
+    @patch('process_pr_check_handler.process_check_job')
+    def test_handler_resets_budget_per_record(self, mock_process):
+        handler_module._github_retry_budget.take(100)
+        seen = []
+        mock_process.side_effect = (
+            lambda job: seen.append(handler_module._github_retry_budget.remaining_s)
+        )
+        body = json.dumps({
+            "checkType": "ADR_COMPLIANCE", "pr_number": 1,
+            "repository": "owner/repo", "changedFiles": ["a.py"],
+        })
+        handler_module.handler(
+            {"Records": [{"messageId": "m1", "body": body}]}, None,
+        )
+        assert seen == [handler_module._GITHUB_RETRY_BUDGET_S]
+
+
 class TestStoreCheckResult:
     """Test storing check results in DynamoDB."""
 
@@ -1889,11 +2052,18 @@ class TestCheckHandlerSignatureWidening:
     def test_check_adr_compliance_defaults_to_github(self):
         # Passing no provider should not raise NotImplementedError.
         # We patch the internals it calls so no real network happens.
+        # An evaluable path is required: an empty changed_files list now
+        # returns NOT_EVALUATED before any provider work (ADR-064).
+        kwargs = self._minimal_kwargs()
+        kwargs["changed_files"] = ["lambda/hello/handler.py"]
         with patch.object(adr_compliance_module, "get_github_token", return_value="tok"), \
-             patch.object(adr_compliance_module, "analyze_lambda_handlers", return_value={"status": "PASS", "details": []}), \
-             patch.object(adr_compliance_module, "analyze_terraform_files", return_value={"status": "PASS", "details": []}):
-            result = adr_compliance_module.check_adr_compliance(**self._minimal_kwargs())
+             patch.object(adr_compliance_module, "_evaluate_files",
+                          return_value={"status": "PASS", "message": "ok",
+                                        "details": [], "findings": []}) as mock_eval:
+            result = adr_compliance_module.check_adr_compliance(**kwargs)
             assert result["status"] == "PASS"
+            assert mock_eval.call_args.kwargs["provider"] == "github"
+            assert mock_eval.call_args.kwargs["github_token"] == "tok"
 
     # Chunks 03 + 04 wired ADO for ALL six check handlers, and the
     # GitLab chunk (05) wired gitlab, so the NotImplementedError guards
@@ -1929,7 +2099,7 @@ class TestRunCheckProviderForwarding:
     """run_check() extracts provider context from CheckJob and forwards
     it to each handler. On a GitHub job (default provider) the handler
     behaves as before. On an ADO job, the handler receives the ADO context
-    and raises NotImplementedError."""
+    and runs the ADO source-fetch path."""
 
     def _ado_job(self, check_type="ADR_COMPLIANCE"):
         return CheckJob(
@@ -1967,9 +2137,7 @@ class TestRunCheckProviderForwarding:
 
     @patch.object(handler_module, "check_adr_compliance")
     def test_forwards_ado_context_to_handler(self, mock_check):
-        # Even though the handler's NotImplementedError would fire in
-        # reality, we mock it here to inspect the kwargs run_check
-        # actually passes.
+        # Mocked to inspect the kwargs run_check actually passes.
         mock_check.return_value = {"status": "PASS", "message": "ok", "details": []}
         run_check(self._ado_job("ADR_COMPLIANCE"))
         _, kwargs = mock_check.call_args
@@ -2083,7 +2251,8 @@ class TestADRComplianceADO:
              patch("shared.source_fetch.fetch_file_at_sha",
                    side_effect=[b"before content\n", b"after content\n"]), \
              patch.object(adr_compliance_module, "query_knowledge_base",
-                          return_value={"answer": "std", "sources": []}), \
+                          return_value={"answer": "std",
+                                        "sources": [{"title": "ADR-004"}]}), \
              patch.object(adr_compliance_module, "analyze_code_with_claude",
                           return_value={"compliant": True, "explanation": "ok", "suggestions": []}):
             result = adr_compliance_module.check_adr_compliance(
@@ -2128,7 +2297,8 @@ class TestADRComplianceADO:
         with patch("shared.pr_metadata.fetch_pr_metadata", return_value=fake_pr), \
              patch("shared.source_fetch.fetch_file_at_sha", side_effect=_fetch), \
              patch.object(adr_compliance_module, "query_knowledge_base",
-                          return_value={"answer": "std", "sources": []}), \
+                          return_value={"answer": "std",
+                                        "sources": [{"title": "ADR-004"}]}), \
              patch.object(adr_compliance_module, "analyze_code_with_claude",
                           return_value={"compliant": True, "explanation": "ok", "suggestions": []}):
             result = adr_compliance_module.check_adr_compliance(
@@ -2148,18 +2318,23 @@ class TestADRComplianceADO:
 
     def test_github_path_unchanged_by_ado_addition(self):
         # Regression: passing no provider kwarg still runs the GitHub
-        # path with a get_github_token + fetch_pr_file_diff flow.
+        # path (get_github_token, no ADO token refresh) into the shared
+        # per-file evaluator.
         with patch.object(adr_compliance_module, "get_github_token", return_value="ghp"), \
-             patch.object(adr_compliance_module, "analyze_lambda_handlers",
-                          return_value={"status": "PASS", "message": "ok", "details": []}), \
-             patch.object(adr_compliance_module, "analyze_terraform_files",
-                          return_value={"status": "PASS", "message": "ok", "details": []}):
+             patch.object(adr_compliance_module, "refresh_ado_token") as mock_ado, \
+             patch.object(adr_compliance_module, "_evaluate_files",
+                          return_value={"status": "PASS", "message": "ok",
+                                        "details": [], "findings": []}) as mock_eval:
             result = adr_compliance_module.check_adr_compliance(
                 check_type="ADR_COMPLIANCE",
-                pr_number=1, repository="o/r", changed_files=[],
+                pr_number=1, repository="o/r",
+                changed_files=["src/main/java/com/acme/OrderController.java"],
                 query_kb_lambda_name="qkb", github_token_param="/x",
             )
         assert result["status"] == "PASS"
+        mock_ado.assert_not_called()
+        assert mock_eval.call_args.kwargs["provider"] == "github"
+        assert mock_eval.call_args.kwargs["github_token"] == "ghp"
 
 
 class TestArchitecturalDuplicationADO:
@@ -2427,7 +2602,8 @@ class TestTestCoverageADO:
                 provider="azure_devops", connection_id="c",
                 ado_org="o", ado_project="p", ado_repo="r",
             )
-        assert result["status"] in ("PASS", "WARN", "FAIL")
+        # No changed files means nothing to read: NOT_EVALUATED (ADR-064).
+        assert result["status"] == "NOT_EVALUATED"
 
 
 class TestGitLabCheckJob:
@@ -3513,3 +3689,228 @@ class TestPrCheckWorkspaceAttribution:
             bedrock_module.call_bedrock("prompt")
 
         assert mock_audit.call_args.kwargs["workspace_id"] == ""
+
+
+# ---------------------------------------------------------------------------
+# ADR-064: classifier config on the job, NOT_EVALUATED status, and
+# language-agnostic README newness detection.
+# ---------------------------------------------------------------------------
+
+_INFO_GLYPH = "\u2139\ufe0f"
+
+_CLASSIFIER_DICT = {
+    "source_roots": ["services"],
+    "exclude_patterns": ["gen/*"],
+    "infra_dir": "infra",
+    "infra_tool": "terraform",
+}
+
+
+class TestCheckJobClassifierConfig:
+    """CheckJob carries the repo's classifier config from analyze-pr."""
+
+    def _body(self, **extra):
+        body = {
+            "checkType": "ADR_COMPLIANCE",
+            "pr_number": 5,
+            "repository": "owner/repo",
+            "changedFiles": ["src/main/java/com/acme/OrderController.java"],
+        }
+        body.update(extra)
+        return body
+
+    def test_parses_field_name_key(self):
+        # analyze-pr serializes with job.json() -> field names, not aliases.
+        job = CheckJob(**json.loads(json.dumps(
+            self._body(classifier_config=_CLASSIFIER_DICT))))
+        assert job.classifier_config == _CLASSIFIER_DICT
+
+    def test_parses_alias_key(self):
+        job = CheckJob(**self._body(classifierConfig=_CLASSIFIER_DICT))
+        assert job.classifier_config == _CLASSIFIER_DICT
+
+    def test_absent_means_defaults(self):
+        # Messages queued before the field existed must still parse.
+        job = CheckJob(**self._body())
+        assert job.classifier_config is None
+
+    def test_explicit_null_parses(self):
+        job = CheckJob(**self._body(classifier_config=None))
+        assert job.classifier_config is None
+
+    def test_non_dict_rejected(self):
+        with pytest.raises(ValidationError):
+            CheckJob(**self._body(classifier_config="not-a-dict"))
+
+
+class TestRunCheckForwardsClassifierConfig:
+    """Every file-classifying check gets classifier_config; license does not."""
+
+    def _job(self, check_type, cfg=_CLASSIFIER_DICT):
+        return CheckJob(checkType=check_type, pr_number=9, repository="o/r",
+                        changedFiles=["cmd/api/main.go"], classifier_config=cfg)
+
+    @pytest.mark.parametrize("check_type,fn_name", [
+        ("ADR_COMPLIANCE", "check_adr_compliance"),
+        ("README_FRESHNESS", "check_readme_freshness"),
+        ("TEST_COVERAGE", "check_test_coverage"),
+        ("BREAKING_CHANGES", "check_breaking_changes"),
+        ("ARCHITECTURAL_DUPLICATION", "check_architectural_duplication"),
+    ])
+    def test_forwards_classifier_config(self, check_type, fn_name):
+        with patch.object(handler_module, fn_name) as mock_check:
+            mock_check.return_value = {"status": "PASS", "message": "ok", "details": []}
+            run_check(self._job(check_type))
+        assert mock_check.call_args.kwargs["classifier_config"] == _CLASSIFIER_DICT
+
+    @pytest.mark.parametrize("fn_name,check_type", [
+        ("check_adr_compliance", "ADR_COMPLIANCE"),
+        ("check_test_coverage", "TEST_COVERAGE"),
+    ])
+    def test_forwards_none_when_absent(self, fn_name, check_type):
+        with patch.object(handler_module, fn_name) as mock_check:
+            mock_check.return_value = {"status": "PASS", "message": "ok", "details": []}
+            run_check(self._job(check_type, cfg=None))
+        assert mock_check.call_args.kwargs["classifier_config"] is None
+
+    def test_license_compliance_does_not_get_classifier_config(self):
+        with patch.object(handler_module, "check_license_compliance") as mock_check:
+            mock_check.return_value = {"status": "PASS", "message": "ok", "details": []}
+            run_check(self._job("LICENSE_COMPLIANCE"))
+        assert "classifier_config" not in mock_check.call_args.kwargs
+
+    def test_real_handlers_accept_the_kwarg(self):
+        # Guards the dispatch against a check whose signature lacks the
+        # parameter: run_check would raise TypeError in production.
+        import inspect
+        for fn in (handler_module.check_adr_compliance,
+                   handler_module.check_readme_freshness,
+                   handler_module.check_test_coverage,
+                   handler_module.check_breaking_changes,
+                   handler_module.check_architectural_duplication):
+            param = inspect.signature(fn).parameters["classifier_config"]
+            assert param.kind is inspect.Parameter.KEYWORD_ONLY
+            assert param.default is None
+
+
+class TestNotEvaluatedStatus:
+    """A check that read none of its files is stored and rendered as NOT_EVALUATED."""
+
+    def _result(self, **extra):
+        kwargs = dict(
+            PK="PR#github#owner/repo#3", SK="CHECK#adr_compliance",
+            checkType="ADR_COMPLIANCE", status="NOT_EVALUATED",
+            message="Not evaluated: no standards found for Java controller",
+            details=["- `src/main/java/com/acme/OrderController.java`: not evaluated "
+                     "(no standards found for Java controller)"],
+            timestamp="2026-01-01T00:00:00Z",
+        )
+        kwargs.update(extra)
+        return CheckResult(**kwargs)
+
+    def test_enum_value(self):
+        assert CheckStatus("NOT_EVALUATED") is CheckStatus.NOT_EVALUATED
+        assert CheckStatus.NOT_EVALUATED.value == "NOT_EVALUATED"
+
+    def test_comment_summary_line_starts_with_info_glyph(self):
+        comment = format_check_comment(self._result())
+        summary = comment.split("<summary>", 1)[1].split("</summary>", 1)[0]
+        assert summary.startswith(_INFO_GLYPH)
+        assert "<b>ADR COMPLIANCE</b>: Not evaluated: no standards found" in summary
+        assert "OrderController.java" in comment
+        for glyph in ("\u2705", "\u274c", "\u26a0\ufe0f"):
+            assert glyph not in summary
+
+    def test_store_writes_not_evaluated(self):
+        with patch.object(handler_module.dual_write, "ddb_put_item") as mock_put:
+            store_check_result(self._result())
+        item = mock_put.call_args.args[1]
+        assert item["status"] == "NOT_EVALUATED"
+
+    def test_process_check_job_stores_and_posts_not_evaluated(self):
+        job = CheckJob(checkType="ADR_COMPLIANCE", pr_number=3,
+                       repository="owner/repo",
+                       changedFiles=["src/main/java/com/acme/OrderController.java"])
+        check_out = {
+            "checkType": "ADR_COMPLIANCE",
+            "status": "NOT_EVALUATED",
+            "message": "Not evaluated: no standards found for Java controller",
+            "details": ["- `src/main/java/com/acme/OrderController.java`: "
+                        "not evaluated (no standards found for Java controller)"],
+            "findings": [],
+        }
+        with patch("process_pr_check_handler.run_check", return_value=check_out), \
+             patch("process_pr_check_handler._get_existing_check_result_row",
+                   return_value=None), \
+             patch.object(handler_module.dual_write, "ddb_put_item") as mock_put, \
+             patch("process_pr_check_handler.get_github_token", return_value="t"), \
+             patch("process_pr_check_handler.post_pr_comment",
+                   return_value={"id": 11, "html_url": "u"}) as mock_post, \
+             patch("process_pr_check_handler._sync_inline_findings"):
+            result = process_check_job(job)
+
+        assert result.status == CheckStatus.NOT_EVALUATED
+        stored = [c.args[1] for c in mock_put.call_args_list]
+        assert len(stored) == 2
+        assert all(item["status"] == "NOT_EVALUATED" for item in stored)
+        body = mock_post.call_args.args[2]
+        summary = body.split("<summary>", 1)[1].split("</summary>", 1)[0]
+        assert summary.startswith(_INFO_GLYPH)
+
+
+class TestComputeNewHandlerFilesPolyglot:
+    """README newness detection uses the per-file classifier, so entry
+    points in any language count, not just ``lambda/*/handler.py``."""
+
+    def _job(self, files, cfg=None):
+        return CheckJob(checkType="README_FRESHNESS", pr_number=7,
+                        repository="owner/repo", changedFiles=files,
+                        classifier_config=cfg)
+
+    def test_new_java_controller_returned(self):
+        path = "src/main/java/com/acme/OrderController.java"
+        job = self._job([path, "src/main/java/com/acme/OrderService.java",
+                         "src/test/java/com/acme/OrderControllerTest.java"])
+        info = {path: _info([1], is_new=True)}
+        with patch("process_pr_check_handler._compute_diff_info",
+                   return_value=info) as mock_cdi:
+            out = handler_module._compute_new_handler_files(job)
+        assert out == {path}
+        # Only the entry point is fetched: the service module and the
+        # test file are not.
+        assert mock_cdi.call_args.args[1] == [path]
+
+    def test_existing_entry_point_not_returned(self):
+        path = "src/main/java/com/acme/OrderController.java"
+        job = self._job([path])
+        with patch("process_pr_check_handler._compute_diff_info",
+                   return_value={path: _info([3], is_new=False)}):
+            out = handler_module._compute_new_handler_files(job)
+        assert out == set()
+
+    def test_go_main_and_python_handler_both_considered(self):
+        files = ["cmd/api/main.go", "lambda/new-fn/handler.py", "pkg/util/util.go"]
+        job = self._job(files)
+        with patch("process_pr_check_handler._compute_diff_info",
+                   return_value={}) as mock_cdi:
+            handler_module._compute_new_handler_files(job)
+        assert mock_cdi.call_args.args[1] == ["cmd/api/main.go", "lambda/new-fn/handler.py"]
+
+    def test_excluded_entry_point_skipped_without_fetch(self):
+        job = self._job(["gen/api/main.go"],
+                        cfg={"exclude_patterns": ["gen/*"]})
+        with patch("process_pr_check_handler._compute_diff_info") as mock_cdi:
+            out = handler_module._compute_new_handler_files(job)
+        assert out == set()
+        mock_cdi.assert_not_called()
+
+    def test_is_readme_handler_file_uses_classifier(self):
+        from shared.source_files import ClassifierConfig
+        cfg = ClassifierConfig()
+        assert handler_module._is_readme_handler_file(
+            "src/main/java/com/acme/OrderController.java", cfg) is True
+        assert handler_module._is_readme_handler_file(
+            "lambda/fn/handler.py", cfg) is True
+        assert handler_module._is_readme_handler_file(
+            "lambda/tests/unit/handler.py", cfg) is False
+        assert handler_module._is_readme_handler_file("README.md", cfg) is False

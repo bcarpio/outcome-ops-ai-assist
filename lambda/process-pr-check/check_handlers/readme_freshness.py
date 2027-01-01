@@ -5,8 +5,13 @@ README Freshness check handler.
 
 Checks:
 - If infrastructure files changed, the documentation should be updated
-- If new handlers were added, the documentation should cover them
+- If new entry points were added (a Lambda handler, a Java controller, a Go
+  ``cmd/<x>/main.go``, a C# ``Program.cs``, a TypeScript route, ...), the
+  documentation should cover them
 - Uses Claude to judge whether the documentation changes are meaningful
+
+Entry points are recognized by path in every language by
+``shared.source_files`` (ADR-064).
 
 "Documentation" is any README file in the repo plus the doc locations the
 repo declares in ``.outcomeops.yaml`` (``ingestion.docs_paths`` and
@@ -107,24 +112,26 @@ def extract_file_diff_from_full_diff(full_diff: str, file_path: str) -> str:
     return "\n".join(file_diff_lines) if file_diff_lines else ""
 
 
-def extract_handler_names(files: List[str]) -> List[str]:
+def extract_handler_names(files: List[str], config: Any = None) -> List[str]:
     """
-    Extract handler names from file paths.
+    Names of the entry points among ``files``, in any language.
 
-    Example: lambda/hello/handler.py -> "hello"
+    Examples: ``lambda/hello/handler.py`` -> ``"hello"``,
+    ``cmd/worker/main.go`` -> ``"worker"``,
+    ``src/main/java/.../InvoiceController.java`` -> ``"InvoiceController"``.
+    Files that are not entry points (tests, modules, docs) are skipped.
+    ``config`` is a ``shared.source_files.ClassifierConfig`` (None: defaults).
     """
-    handlers = []
+    from shared.source_files import classify_file, entry_point_name, is_entry_point
 
+    names = []
     for file in files:
-        # Filter Lambda handler files (exclude tests and shared code)
-        if (file.startswith("lambda/") and file.endswith("/handler.py") and "/tests/" not in file):
-            parts = file.split("/")
-            # Get handler directory name (e.g., "hello" from lambda/hello/handler.py)
-            if len(parts) >= 3:
-                handlers.append(parts[1])
+        cf = classify_file(file, config)
+        if is_entry_point(cf):
+            names.append(entry_point_name(cf))
 
-    # Remove duplicates
-    return list(set(handlers))
+    # Remove duplicates, keep first-seen order
+    return list(dict.fromkeys(names))
 
 
 def extract_infrastructure_names(
@@ -234,7 +241,9 @@ def analyze_readme_with_claude(
     """
     changes_summary = []
     if handler_names:
-        changes_summary.append(f"- New/modified Lambda handlers: {', '.join(handler_names)}")
+        changes_summary.append(
+            f"- New entry points (handlers, controllers, services): {', '.join(handler_names)}"
+        )
     if infra_names:
         changes_summary.append(f"- Infrastructure changes: {', '.join(infra_names)}")
 
@@ -251,13 +260,13 @@ DOCUMENTATION DIFF (what was added/removed, one section per file):
 ```
 
 TASK:
-Analyze ONLY the provided documentation diff above. Determine if it adequately documents the specific changes listed (new Lambda handlers and/or infrastructure changes).
+Analyze ONLY the provided documentation diff above. Determine if it adequately documents the specific changes listed (new entry points and/or infrastructure changes).
 
 IMPORTANT RULES:
 1. ONLY use information from the documentation diff provided above
 2. Do NOT make assumptions about what might be documented elsewhere
 3. Do NOT hallucinate or invent documentation that isn't in the diff
-4. Check if the specific handler names or infrastructure components are mentioned in the added lines (+ lines in diff)
+4. Check if the specific entry point names or infrastructure components are mentioned in the added lines (+ lines in diff)
 
 RESPONSE FORMAT:
 Respond with ONLY a JSON object (no markdown, no code blocks):
@@ -453,13 +462,15 @@ def check_readme_freshness(
     ado_project: str | None = None,
     ado_repo: str | None = None,
     new_files: Optional[Set[str]] = None,
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     README Freshness check handler.
 
     Checks:
     - If infrastructure files changed, the documentation should be updated
-    - If new handlers were added, the documentation should cover them
+    - If new entry points were added in any language, the documentation
+      should cover them
     - Uses Claude to judge whether the documentation changes are meaningful
 
     Documentation is any README file plus the repo's declared doc locations,
@@ -468,11 +479,20 @@ def check_readme_freshness(
     ``docs/adr``, ``terraform``).
 
     ``new_files`` is the set of changed files absent at the PR base and
-    present at head. When it is a set, only handlers in it count as new;
-    edits to existing handlers do not require a documentation update. When
-    it is ``None`` (newness unknown), any changed handler still triggers the
-    check, but the message does not claim the handlers are new.
+    present at head. When it is a set, only entry points in it count as new;
+    edits to existing entry points do not require a documentation update.
+    When it is ``None`` (newness unknown), any changed entry point still
+    triggers the check, but the message does not claim they are new.
+
+    ``classifier_config`` is ``ClassifierConfig.to_dict()`` from the check
+    job (None: defaults); it decides which changed files are entry points.
+
+    A documentation update whose diff cannot be read returns
+    ``NOT_EVALUATED`` ("diff unavailable"); a failure while fetching the
+    diff or calling the model stays a WARN ("could not verify adequacy").
     """
+    from shared.source_files import KIND_IAC, ClassifierConfig, classify_files, is_entry_point
+
     if provider not in ("github", "azure_devops", "gitlab"):
         raise NotImplementedError(
             f"check_readme_freshness does not support provider={provider!r}."
@@ -485,10 +505,14 @@ def check_readme_freshness(
 
     usage_tracker = UsageTracker()
 
-    handler_files = [
-        f for f in changed_files
-        if f.startswith("lambda/") and f.endswith("/handler.py") and "/tests/" not in f
-    ]
+    cfg = ClassifierConfig.from_dict(classifier_config)
+    classified = classify_files(changed_files, cfg)
+    entry_points = [cf for cf in classified if is_entry_point(cf)]
+    # IaC the classifier recognizes anywhere in the tree (Helm, Kubernetes,
+    # CloudFormation, Terraform outside the infrastructure directory) is an
+    # infrastructure change too (ADR-064), not only files under infra_dir.
+    classified_iac = {cf.path for cf in classified if cf.kind == KIND_IAC}
+    handler_files = [cf.path for cf in entry_points]
     newness_known = new_files is not None
     if newness_known:
         # Modified handlers are not a documentation trigger; only new ones are.
@@ -520,9 +544,19 @@ def check_readme_freshness(
     infra_files = [
         f for f in changed_files
         if is_infrastructure_file(f, settings.infra_dir, settings.infra_tool)
+        or f in classified_iac
     ]
     doc_files = [f for f in changed_files if is_documentation_file(f, settings.doc_dirs)]
     where = settings.describe_locations()
+
+    relevant_set = set(relevant_handler_files)
+    # Keep the Lambda wording when every relevant entry point is a Lambda
+    # handler; any other language is named generically.
+    entry_label = (
+        "Lambda handler"
+        if all(cf.framework_hint == "aws-lambda" for cf in entry_points if cf.path in relevant_set)
+        else "entry point"
+    )
 
     if not infra_files and not relevant_handler_files:
         return {
@@ -542,17 +576,18 @@ def check_readme_freshness(
             )
         if relevant_handler_files and newness_known:
             details.append(
-                f"New Lambda handlers added ({len(relevant_handler_files)} file(s)) but no "
+                f"New {entry_label}s added ({len(relevant_handler_files)} file(s)) but no "
                 f"documentation was updated (looked in {where})."
             )
         elif relevant_handler_files:
             details.append(
-                f"Lambda handler files changed ({len(relevant_handler_files)} file(s)) but no "
+                f"{entry_label[0].upper()}{entry_label[1:]} files changed "
+                f"({len(relevant_handler_files)} file(s)) but no "
                 f"documentation was updated (looked in {where}); could not determine "
                 "whether any are new."
             )
         details.append(
-            "Consider documenting new resources, handlers, and their purposes. "
+            "Consider documenting new resources, entry points, and their purposes. "
             "Documentation locations are set by ingestion.docs_paths in .outcomeops.yaml."
         )
         return {
@@ -585,22 +620,30 @@ def check_readme_freshness(
         docs_diff = _combine_doc_diffs(source.file_diffs(doc_files))
 
         if not docs_diff.strip():
-            logger.warning("Documentation files changed but no diff found")
+            # The docs changed but none of their diffs could be read, so
+            # adequacy was never judged: say so rather than PASS (ADR-064).
+            logger.warning(
+                f"[readme_freshness] documentation files changed but no diff "
+                f"found for PR #{pr_number}: {sorted(doc_files)}"
+            )
             return {
                 "checkType": check_type,
-                "status": "PASS",
-                "message": "Documentation updated",
+                "status": "NOT_EVALUATED",
+                "message": "Not evaluated: diff unavailable",
                 "details": [
-                    f"Documentation was modified ({', '.join(sorted(doc_files))}); "
-                    "diff not available for analysis."
+                    f"- `{path}`: not evaluated (diff unavailable)"
+                    for path in sorted(doc_files)
                 ],
                 "usage": usage_tracker
             }
 
-        handler_names = extract_handler_names(relevant_handler_files)
+        handler_names = extract_handler_names(relevant_handler_files, cfg)
         infra_names = extract_infrastructure_names(
             changed_files, settings.infra_dir, settings.infra_tool
-        )
+        ) + [
+            f.rsplit(".", 1)[0] for f in infra_files
+            if not is_infrastructure_file(f, settings.infra_dir, settings.infra_tool)
+        ]
 
         analysis = analyze_readme_with_claude(
             docs_diff, handler_names, infra_names, usage_tracker, workspace_id=owning_ws
@@ -622,7 +665,8 @@ def check_readme_freshness(
                 analysis["explanation"],
                 "",
                 "Suggested improvements:",
-                "- Document each new Lambda handler where this repo keeps handler docs",
+                "- Document each new entry point (handler, controller, service) "
+                "where this repo keeps that documentation",
                 "- Update directory structure diagrams",
                 "- Document the purpose and usage of new components"
             ],

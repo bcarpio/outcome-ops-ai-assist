@@ -142,14 +142,21 @@ class TestQueryVectorSearch:
         assert results[0].source == "repo/handler.py"
 
         # Assert: invoked query-kb directly (not a removed vector-query) in raw mode,
-        # scoped to the resolved workspace(s) and to handler-group-summaries only.
+        # scoped to the resolved workspace(s) and to the entry-point and
+        # infrastructure summary types of every language.
         _, kwargs = mock_lambda.invoke.call_args
         assert kwargs["FunctionName"] == "query-kb"
         sent = json.loads(kwargs["Payload"])
         assert sent["raw"] is True
         assert sent["topK"] == 5
         assert sent["workspaceIds"] == ["ws-1"]
-        assert sent["docTypes"] == ["handler-group-summary"]
+        assert sent["docTypes"] == [
+            "handler-group-summary", "source-module-summary",
+            "csharp-project-summary", "api-routes-summary",
+            "infrastructure-summary", "kubernetes-summary",
+        ]
+        # No vector type in the result -> doc_type stays None.
+        assert results[0].doc_type is None
 
     @mock_aws()
     @patch('breaking_changes_handler.lambda_client')
@@ -512,8 +519,12 @@ class TestCheckBreakingChanges:
 
         # Assert
         assert result["checkType"] == "BREAKING_CHANGES"
+        # No workspace scope, so plane 1 did not run: the heuristic alone
+        # never claims safety (ADR-054).
         assert result["status"] == "PASS"
-        assert "No dependencies found" in result["message"]
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files)")
 
     @patch('breaking_changes_handler.query_vector_search')
     def test_check_breaking_changes_infra_only_skipped(self, mock_query):
@@ -551,9 +562,11 @@ class TestCheckBreakingChanges:
         )
 
         # Assert
+        # No workspace scope, so plane 1 did not run either: nothing was read,
+        # which is NOT_EVALUATED, never PASS (ADR-054).
         assert result["checkType"] == "BREAKING_CHANGES"
-        assert result["status"] == "PASS"
-        # Should still return PASS since no high confidence dependencies were found
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: analysis failed"
 
 
 def _blk(removed=(), after=None, head=None):
@@ -1221,6 +1234,7 @@ class TestPlane1ScopeWidening:
                 reader=reader,
             )
         assert result["status"] == "PASS"
+        assert result["message"] == "No dependencies found - safe to modify"
         assert "Changes appear safe to merge." in result["details"]
 
 
@@ -1559,3 +1573,743 @@ class TestPlane1ContractVerdict:
         assert result["status"] == "WARN"
         assert result["message"] == (
             "Consumer analysis incomplete - manual review required")
+
+
+class TestHeuristicDocTypesAreCodeMapLanes:
+    def test_every_heuristic_doc_type_is_a_retrieval_lane(self):
+        from shared.retrieval import CODE_MAP_TYPES
+        assert set(handler_module.HEURISTIC_DOC_TYPES) <= set(CODE_MAP_TYPES)
+
+    def test_kb_vector_result_carries_doc_type(self):
+        r = KbVectorResult(0.5, "t", "Code map - repo", doc_type="source-module-summary")
+        assert r.doc_type == "source-module-summary"
+
+
+class TestEntryPointNameAnyLanguage:
+    """extract_handler_name / detect_change_type classify by role, not by
+    the lambda/*/handler.py path (ADR-064)."""
+
+    @pytest.mark.parametrize("path,expected", [
+        ("lambda/hello/handler.py", "hello"),
+        ("cmd/orders/main.go", "orders"),
+        ("src/main/java/com/acme/OrderController.java", "OrderController"),
+        ("src/Orders.Api/Program.cs", "Orders.Api"),
+        ("lambda/workspace-management/main.py", "workspace-management"),
+        ("services/billing/index.ts", "billing"),
+        ("terraform/lambda.tf", "lambda"),
+        ("infra/network/vpc.tf", "vpc"),
+        ("charts/app/templates/deployment.yaml", "deployment"),
+        ("lambda/shared/pr_metadata.py", "pr_metadata"),
+        ("Makefile", "Makefile"),
+    ])
+    def test_extract_handler_name(self, path, expected):
+        assert extract_handler_name(path) == expected
+
+    def test_generic_stem_without_parent_keeps_stem(self):
+        assert extract_handler_name("main.py") == "main"
+
+    @pytest.mark.parametrize("path,expected", [
+        ("charts/app/templates/deployment.yaml", "infra"),
+        ("charts/app/Chart.yaml", "infra"),
+        ("k8s/service.yaml", "infra"),
+        ("cloudformation/stack.yaml", "infra"),
+        ("modules/vpc/main.tf", "infra"),
+        ("src/main/java/com/acme/OrderController.java", "logic"),
+        ("lambda/schema-registry/handler.py", "logic"),  # entry point beats the schema substring
+        ("src/main/java/com/acme/model/Order.java", "schema"),
+        ("app/models/order.rb", "schema"),
+        ("lambda/shared/util.py", "logic"),
+    ])
+    def test_detect_change_type(self, path, expected):
+        assert detect_change_type(path) == expected
+
+    def test_classifier_config_infra_dir(self):
+        """A non-Terraform infra tool owns its configured directory."""
+        cfg = handler_module_cfg(infra_dir="cdk", infra_tool="cloudformation")
+        assert detect_change_type("cdk/stack.json", cfg) == "infra"
+
+
+def handler_module_cfg(**kw):
+    from shared.source_files import ClassifierConfig
+    return ClassifierConfig(**kw)
+
+
+class TestFilterByDocType:
+    def test_typed_heuristic_types_kept_despite_code_map_label(self):
+        """query-kb labels handler-group / infrastructure summaries
+        "Code map - <repo>"; typed results are filtered by type, not label."""
+        results = [
+            KbVectorResult(0.9, "t", "Code map - repo", doc_type="handler-group-summary"),
+            KbVectorResult(0.9, "t", "source-module-summary - repo", doc_type="source-module-summary"),
+            KbVectorResult(0.9, "t", "Code map - repo", doc_type="code-map"),
+            KbVectorResult(0.9, "t", "repo-overview - repo", doc_type="repo-overview"),
+            KbVectorResult(1.0, "t", "Symbol graph (structural facts)", doc_type="symbol-graph"),
+        ]
+        kept = filter_handler_summaries(results)
+        assert [r.doc_type for r in kept] == [
+            "handler-group-summary", "source-module-summary", "symbol-graph"]
+
+    def test_empty_results(self):
+        assert filter_handler_summaries([]) == []
+
+
+class TestHeuristicPlaneAnyLanguage:
+    """Heuristic plane scope by role (ADR-064): entry points in every language
+    plus IaC in every tool; files neither plane reads are reported, and a
+    check that read none is NOT_EVALUATED, never PASS (ADR-054)."""
+
+    JAVA = "src/main/java/com/acme/OrderController.java"
+
+    def _run(self, files, **kw):
+        return check_breaking_changes(
+            "BREAKING_CHANGES", 7, "acme/orders", files, "query-kb-lambda", **kw)
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    @patch('breaking_changes_handler.lambda_client')
+    def test_java_controller_in_heuristic_scope_and_doc_types(self, mock_lambda, _scope):
+        mock_lambda.invoke.return_value = {
+            "Payload": Mock(read=Mock(return_value=json.dumps({
+                "statusCode": 200,
+                "body": json.dumps({"results": [{
+                    "score": 0.9,
+                    "text": "BillingService calls OrderController over HTTP",
+                    "source": "source-module-summary - billing",
+                    "type": "source-module-summary",
+                }]}),
+            }).encode()))
+        }
+        # reader=None with no change_blocks: plane 1 fails closed; patch it out
+        # so only the heuristic is exercised here.
+        with patch('breaking_changes_handler.symbol_graph_consumers',
+                   return_value=([], [])):
+            result = self._run([self.JAVA], anchors={self.JAVA: [4]},
+                               change_blocks={self.JAVA: []})
+        sent = json.loads(mock_lambda.invoke.call_args.kwargs["Payload"])
+        assert "source-module-summary" in sent["docTypes"]
+        assert "OrderController" in sent["query"]
+        assert result["status"] == "WARN"
+        assert "consumer(s) detected" in result["message"]
+        assert result["findings"][0]["path"] == self.JAVA
+        assert result["findings"][0]["line"] == 4
+
+    @patch('breaking_changes_handler.query_vector_search')
+    def test_helm_template_is_infra_and_skips_query(self, mock_query):
+        result = self._run(["charts/app/templates/deployment.yaml"])
+        mock_query.assert_not_called()
+        assert result["status"] == "PASS"
+        assert any("infra changes" in d for d in result["details"])
+
+    def test_ruby_model_only_is_not_evaluated(self):
+        result = self._run(["app/models/order.rb"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == (
+            "Not evaluated: no entry points changed; "
+            "no symbol-graph extractor for Ruby")
+        assert result["details"] == [
+            "- `app/models/order.rb`: not evaluated (no entry points changed; "
+            "no symbol-graph extractor for Ruby)"]
+        assert result["findings"] == []
+
+    def test_multiple_languages_named_in_summary(self):
+        result = self._run(["app/models/order.rb", "src/lib/util.js", "README.md"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"].endswith("no symbol-graph extractor for JavaScript, Ruby")
+        assert len(result["details"]) == 2
+
+    def test_docs_only_still_pass(self):
+        result = self._run(["README.md", "docs/guide.md", "package.json"])
+        assert result["status"] == "PASS"
+        assert "No schema, logic, or infrastructure changes" in result["message"]
+
+    @patch('breaking_changes_handler.query_vector_search', return_value=[])
+    def test_partial_coverage_clause_and_details(self, _mock_query):
+        result = self._run(["app/controllers/orders_controller.rb",
+                            "app/models/order.rb", "terraform/main.tf"])
+        assert result["status"] == "PASS"
+        assert result["message"].endswith("(2 of 3 changed files evaluated)")
+        assert ("- `app/models/order.rb`: not evaluated (no entry points changed; "
+                "no symbol-graph extractor for Ruby)") in result["details"]
+
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_without_plane1_is_not_evaluated(self, _mock_query, caplog):
+        result = self._run(["app/controllers/orders_controller.rb"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: analysis failed"
+        assert result["details"] == [
+            "- `app/controllers/orders_controller.rb`: not evaluated (analysis failed)"]
+        assert "KB down" in caplog.text
+
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_with_other_file_read_adds_clause(self, _mock_query):
+        result = self._run(["app/controllers/orders_controller.rb", "k8s/svc.yaml"])
+        assert result["status"] == "PASS"
+        assert result["message"].endswith("(1 of 2 changed files evaluated)")
+        assert ("- `app/controllers/orders_controller.rb`: not evaluated "
+                "(analysis failed)") in result["details"]
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_on_plane1_file_counts_as_read(self, _mock_query, _scope):
+        """With plane 1 running, handler.py is read by it, so a heuristic
+        failure alone does not make it unread."""
+        reader = TestSymbolGraphConsumers._FakeSGR(at_line=None)
+        result = self._run(
+            ["lambda/hello/handler.py"],
+            anchors={"lambda/hello/handler.py": [4]},
+            change_blocks={"lambda/hello/handler.py": [_blk(removed=(4,), head=4)]},
+            reader=reader)
+        assert result["status"] == "PASS"
+        assert "evaluated)" not in result["message"]
+
+    @patch('breaking_changes_handler.query_vector_search',
+           side_effect=RuntimeError("KB down"))
+    def test_query_failure_without_scope_on_plane1_file_is_unread(self, _mock_query):
+        result = self._run(["lambda/hello/handler.py"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["details"] == [
+            "- `lambda/hello/handler.py`: not evaluated (analysis failed)"]
+
+    def test_classifier_config_exclude_pattern(self):
+        """An excluded path is not evaluable, so it is neither read nor
+        reported."""
+        result = self._run(["app/models/order.rb"],
+                           classifier_config={"exclude_patterns": ["app/*"]})
+        assert result["status"] == "PASS"
+
+    def test_duplicate_paths_counted_once(self):
+        result = self._run(["app/models/order.rb", "app/models/order.rb"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert len(result["details"]) == 1
+
+    def test_plane1_test_marker_file_reason(self):
+        """A symbol-graph-language file plane 1 skips by its test markers but
+        the classifier calls source gets the plain reason."""
+        reason = handler_module._uncovered_reason(
+            SimpleNamespace(path="lib/foo_test.go", language="go"))
+        assert reason == "no entry points changed"
+        assert handler_module._not_evaluated_summary(
+            {"lib/foo_test.go": reason}) == "no entry points changed"
+
+
+class TestHeuristicNeverClaimsSafety:
+    """ADR-054: the low-confidence heuristic must never produce a "safe"
+    verdict on its own."""
+
+    @patch('breaking_changes_handler.query_vector_search')
+    def test_infra_only_pass_is_heuristic_wording(self, _mock_query):
+        result = check_breaking_changes(
+            "BREAKING_CHANGES", 1, "acme/infra", ["terraform/lambda.tf"], "query-kb-lambda")
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files)")
+        assert "Changes appear safe to merge." not in result["details"]
+        assert handler_module._HEURISTIC_ONLY_DETAIL in result["details"]
+        assert not any("safe to" in d for d in result["details"])
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    def test_plane1_ran_appends_heuristic_only_paths(self, _mock_scope):
+        reader = TestSymbolGraphConsumers._FakeSGR(at_line=None)
+        with patch('breaking_changes_handler.query_vector_search', return_value=[]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 123, "bcarpio/outcome-ops-ai-assist",
+                ["lambda/hello/handler.py", "terraform/lambda.tf", "k8s/svc.yaml"],
+                "query-kb-lambda",
+                anchors={"lambda/hello/handler.py": [4]},
+                change_blocks={"lambda/hello/handler.py": [_blk(removed=(4,), head=4)]},
+                reader=reader,
+            )
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No dependencies found - safe to modify "
+            "(heuristic only for: terraform/lambda.tf, k8s/svc.yaml)")
+
+    @patch('breaking_changes_handler.query_vector_search', return_value=[])
+    def test_heuristic_only_with_unread_keeps_count_clause(self, _mock_query):
+        result = check_breaking_changes(
+            "BREAKING_CHANGES", 1, "acme/app",
+            ["app/controllers/orders_controller.rb", "app/models/order.rb"],
+            "query-kb-lambda")
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files) (1 of 2 changed files evaluated)")
+
+
+class TestPlane1UnavailableIsUnread:
+    """Without a resolved workspace scope plane 1 cannot run: files only
+    plane 1 would read are unread ("symbol graph unavailable")."""
+
+    @pytest.mark.parametrize("scope", [None, []])
+    def test_shared_only_failed_scope_is_not_evaluated(self, scope):
+        files = ["lambda/shared/pr_metadata.py", "lambda/shared/util.py"]
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=scope):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 1, "acme/app", files, "query-kb-lambda")
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: symbol graph unavailable"
+        assert result["details"] == [
+            "- `lambda/shared/pr_metadata.py`: not evaluated (symbol graph unavailable)",
+            "- `lambda/shared/util.py`: not evaluated (symbol graph unavailable)",
+        ]
+
+    def test_scope_resolution_raises_is_not_evaluated(self):
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   side_effect=RuntimeError("ddb down")):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 1, "acme/app",
+                ["lambda/shared/util.py"], "query-kb-lambda")
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: symbol graph unavailable"
+
+    @patch('breaking_changes_handler.query_vector_search', return_value=[])
+    def test_mix_heuristic_read_some_failed_scope(self, _mock_query):
+        files = ["lambda/hello/handler.py", "lambda/shared/util.py", "terraform/main.tf"]
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=None):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 1, "acme/app", files, "query-kb-lambda")
+        assert result["status"] == "PASS"
+        assert result["message"] == (
+            "No consumers found by the low-confidence heuristic "
+            "(no symbol-graph coverage for these files) (2 of 3 changed files evaluated)")
+        assert result["details"][-1] == (
+            "- `lambda/shared/util.py`: not evaluated (symbol graph unavailable)")
+        assert not any("handler.py`: not evaluated" in d for d in result["details"])
+
+
+# ---------------------------------------------------------------------------
+# Live-fixture shapes: a new function appended after the LAST function of a
+# file must not be reported as a change to that function (ADR-054 plane 1,
+# new-definition rule). The graph's file index is start-line only, emulated
+# here from a real extractor parse of the BASE text.
+# ---------------------------------------------------------------------------
+
+_FIXTURE_REPO = "polyglot-shared"
+_CONSUMER_REPO = "polyglot-consumer"
+
+
+def _writer_signature(sig):
+    """The symbol-graph writer's stored shape for an extractor Signature."""
+    if sig is None:
+        return None
+    return {
+        "params": [{"name": p.name, **({"type": p.type} if p.type else {})}
+                   for p in sig.params],
+        **({"returns": sig.returns} if sig.returns else {}),
+    }
+
+
+def _base_graph_reader(path, base_text, with_signatures=True):
+    """A fake reader whose defines rows are the extractor's parse of
+    ``base_text``: ``at(line)`` follows the start-line-only rule, every
+    symbol has one caller in another repo, and ``definitions`` returns the
+    base row (with the writer-shaped signature unless disabled)."""
+    import extractor
+
+    language = extractor.language_for_path(path)
+    defines = [f for f in extractor.extract_facts_from_bytes(
+        path, language, base_text.encode("utf-8")) if f.kind == "defines"]
+    ordered = sorted(defines, key=lambda f: (f.line, len(f.target_symbol_id)))
+    n_lines = len(base_text.splitlines()) + 5
+
+    by_line = {}
+    for line in range(1, n_lines + 1):
+        enclosing = [f for f in ordered if f.line <= line]
+        if enclosing:
+            by_line[line] = enclosing[-1].target_symbol_id
+
+    rows = {
+        f.target_symbol_id: SimpleNamespace(
+            repo=_FIXTURE_REPO, file_path=path, line=f.line,
+            source_symbol_id=f.source_symbol_id,
+            signature=_writer_signature(f.signature) if with_signatures else None)
+        for f in defines
+    }
+
+    class _Reader(TestSymbolGraphConsumers._FakeSGR):
+        def callers(self, ws, sid):
+            return SimpleNamespace(sites=[SimpleNamespace(
+                repo=_CONSUMER_REPO, file_path="app/use.txt", line=7,
+                source_symbol_id="app::main")], complete=True)
+
+        def definitions(self, ws, sid):
+            row = rows.get(sid)
+            return SimpleNamespace(sites=[row] if row else [], complete=True)
+
+    return _Reader(by_line=by_line)
+
+
+def _blocks_for(path, base_text, head_text):
+    from shared import pr_diff
+
+    diff = pr_diff.compute_file_diff(
+        base_text.encode("utf-8"), head_text.encode("utf-8"), path)
+    return pr_diff.change_blocks(diff)
+
+
+_JAVA_PATH = "src/main/java/com/acme/MathUtils.java"
+_JAVA_BASE = """package com.acme;
+
+public class MathUtils {
+    public int add(int a, int b) {
+        return a + b;
+    }
+
+    public int multiply(int a, int b) {
+        return a * b;
+    }
+}
+"""
+_JAVA_HEAD = _JAVA_BASE.replace("""        return a * b;
+    }
+}
+""", """        return a * b;
+    }
+
+    /** Integer division. */
+    public int divide(int a, int b) {
+        return a / b;
+    }
+}
+""")
+
+_GO_PATH = "mathx/mathx.go"
+_GO_BASE = """package mathx
+
+func Add(a, b int) int {
+\treturn a + b
+}
+
+func Multiply(a, b int) int {
+\treturn a * b
+}
+"""
+_GO_HEAD = _GO_BASE + """
+// Divide divides a by b.
+func Divide(a, b int) int {
+\treturn a / b
+}
+
+func Parse(s string) (int, error) {
+\treturn 0, nil
+}
+"""
+
+_TS_PATH = "src/mathx.ts"
+_TS_BASE = """export function add(a: number, b: number): number {
+  return a + b;
+}
+
+export function multiply(a: number, b: number): number {
+  return a * b;
+}
+"""
+_TS_HEAD = _TS_BASE + """
+export function divide(a: number, b: number): number {
+  return a / b;
+}
+"""
+
+_CS_PATH = "src/Acme/MathUtils.cs"
+_CS_BASE = """namespace Acme
+{
+    public class MathUtils
+    {
+        public int Add(int a, int b)
+        {
+            return a + b;
+        }
+
+        public int Multiply(int a, int b)
+        {
+            return a * b;
+        }
+    }
+}
+"""
+_CS_HEAD = _CS_BASE.replace("""            return a * b;
+        }
+    }
+""", """            return a * b;
+        }
+
+        public int Divide(int a, int b)
+        {
+            return a / b;
+        }
+    }
+""")
+
+_PY_PATH = "lambda/shared/mathx.py"
+_PY_BASE = """def add(a, b):
+    return a + b
+
+
+def multiply(a, b):
+    return a * b
+"""
+_PY_HEAD = _PY_BASE + """
+
+@cached
+def divide(a, b):
+    return a / b
+"""
+
+_APPEND_FIXTURES = [
+    pytest.param(_JAVA_PATH, _JAVA_BASE, _JAVA_HEAD, id="java"),
+    pytest.param(_GO_PATH, _GO_BASE, _GO_HEAD, id="go"),
+    pytest.param(_TS_PATH, _TS_BASE, _TS_HEAD, id="typescript"),
+    pytest.param(_CS_PATH, _CS_BASE, _CS_HEAD, id="csharp"),
+    pytest.param(_PY_PATH, _PY_BASE, _PY_HEAD, id="python"),
+]
+
+
+class TestNewDefinitionAfterLastSymbol:
+    """New-definition rule: an insertion that starts a new definition is a new
+    sibling, not a change to the symbol the start-line-only index returns."""
+
+    @pytest.mark.parametrize("path,base,head", _APPEND_FIXTURES)
+    def test_appended_function_is_not_a_change_to_the_last_one(self, path, base, head):
+        blocks = _blocks_for(path, base, head)
+        assert blocks and all(not b.removed_base_lines for b in blocks)
+        consumers, undetermined = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {path: blocks},
+            reader=_base_graph_reader(path, base), head_texts={path: head})
+        assert consumers == []
+        assert undetermined == []
+
+    @pytest.mark.parametrize("path,base,head", _APPEND_FIXTURES)
+    def test_without_head_text_still_reports_the_last_symbol(self, path, base, head):
+        """No head parse: fail toward reporting (today's behaviour)."""
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {path: _blocks_for(path, base, head)},
+            reader=_base_graph_reader(path, base))
+        assert len({c["changed_symbol_id"] for c in consumers}) == 1
+
+    def test_insertion_inside_last_body_still_flags_it(self):
+        head = _GO_BASE.replace("\treturn a * b\n", "\tlog(a)\n\treturn a * b\n")
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {_GO_PATH: _blocks_for(_GO_PATH, _GO_BASE, head)},
+            reader=_base_graph_reader(_GO_PATH, _GO_BASE),
+            head_texts={_GO_PATH: head})
+        assert [c["changed_symbol_id"] for c in consumers] == ["go:mathx::Multiply"]
+
+    def test_statement_before_new_definition_still_flags_enclosing(self):
+        """A run that extends the previous body and then starts a new function
+        may change the previous symbol: keep reporting it."""
+        base = "def multiply(a, b):\n    return a * b\n"
+        head = ("def multiply(a, b):\n    return a * b\n    audit(a)\n"
+                "\ndef divide(a, b):\n    return a / b\n")
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO, {_PY_PATH: _blocks_for(_PY_PATH, base, head)},
+            reader=_base_graph_reader(_PY_PATH, base), head_texts={_PY_PATH: head})
+        assert [c["changed_symbol_id"] for c in consumers] == [
+            "python:lambda.shared.mathx::multiply"]
+
+    def test_same_symbol_overload_is_still_a_change(self):
+        """A new definition with the enclosing symbol's own id (overload) is
+        not a new sibling: report it so the signature compare decides."""
+        head = _JAVA_HEAD.replace("public int divide(", "public int multiply(")
+        consumers, _ = symbol_graph_consumers(
+            ["ws1"], _FIXTURE_REPO,
+            {_JAVA_PATH: _blocks_for(_JAVA_PATH, _JAVA_BASE, head)},
+            reader=_base_graph_reader(_JAVA_PATH, _JAVA_BASE),
+            head_texts={_JAVA_PATH: head})
+        assert [c["changed_symbol_id"] for c in consumers] == [
+            "java:com.acme::MathUtils::multiply"]
+
+    def test_head_parse_failure_still_flags(self):
+        import extractor
+        with patch.object(extractor, "extract_facts_from_bytes",
+                          side_effect=RuntimeError("boom")):
+            consumers, _ = symbol_graph_consumers(
+                ["ws1"], _FIXTURE_REPO,
+                {_GO_PATH: [_blk(after=9, head=10)]},
+                reader=TestSymbolGraphConsumers._FakeSGR(
+                    by_line={9: "go:mathx::Multiply", 10: "go:mathx::Multiply"},
+                    callers_result=SimpleNamespace(sites=[SimpleNamespace(
+                        repo="other", file_path="a.go", line=1,
+                        source_symbol_id="x")], complete=True)),
+                head_texts={_GO_PATH: _GO_HEAD})
+        assert [c["changed_symbol_id"] for c in consumers] == ["go:mathx::Multiply"]
+
+    def test_head_parsed_once_per_file(self):
+        head = _GO_HEAD
+        blocks = _blocks_for(_GO_PATH, _GO_BASE, head)
+        with patch.object(handler_module, "_head_defines",
+                          wraps=handler_module._head_defines) as spy:
+            symbol_graph_consumers(
+                ["ws1"], _FIXTURE_REPO, {_GO_PATH: blocks + blocks},
+                reader=_base_graph_reader(_GO_PATH, _GO_BASE),
+                head_texts={_GO_PATH: head})
+        assert spy.call_count == 1
+
+    def test_appended_java_method_end_to_end_passes_without_consumer_text(self):
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=["ws1"]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 7, f"acme/{_FIXTURE_REPO}", [_JAVA_PATH],
+                "query-kb-lambda",
+                anchors={_JAVA_PATH: [12]},
+                change_blocks={_JAVA_PATH: _blocks_for(_JAVA_PATH, _JAVA_BASE, _JAVA_HEAD)},
+                head_texts={_JAVA_PATH: _JAVA_HEAD},
+                reader=_base_graph_reader(_JAVA_PATH, _JAVA_BASE),
+            )
+        assert result["status"] == "PASS"
+        assert result["findings"] == []
+        assert not any("multiply" in d for d in result["details"])
+
+
+class TestDefinesNewSiblingRule:
+    """Edge cases of the pure new-definition predicate."""
+
+    _defines_new_sibling = staticmethod(handler_module._defines_new_sibling)
+
+    @staticmethod
+    def _defs(*pairs):
+        return lambda: [SimpleNamespace(line=l, target_symbol_id=s) for l, s in pairs]
+
+    def test_missing_span_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=3)
+        assert not self._defines_new_sibling(blk, "a", "x\n", self._defs((3, "b")))
+
+    def test_inverted_span_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=4, head_last_added=3)
+        assert not self._defines_new_sibling(blk, "a", "x\n", self._defs((3, "b")))
+
+    def test_no_head_text_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=3, head_last_added=4)
+        assert not self._defines_new_sibling(blk, "a", None, self._defs((3, "b")))
+
+    def test_no_head_defines_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=1, head_last_added=2)
+        assert not self._defines_new_sibling(blk, "a", "x\ny\n", lambda: None)
+        assert not self._defines_new_sibling(blk, "a", "x\ny\n", lambda: [])
+
+    def test_definition_outside_span_is_not_a_sibling(self):
+        blk = SimpleNamespace(head_anchor=1, head_last_added=2)
+        assert not self._defines_new_sibling(
+            blk, "a", "x\ny\nz\n", self._defs((3, "b")))
+
+    def test_lead_in_lines_before_definition(self):
+        text = "}\n\n// doc\n[Attr]\n@Override\n# note\n * more\nfn b\n"
+        blk = SimpleNamespace(head_anchor=1, head_last_added=8)
+        assert self._defines_new_sibling(blk, "a", text, self._defs((8, "b")))
+
+
+class TestPlane1ConsumerNeverNextToSafeText:
+    """Any plane-1 consumer, including a body-only change that stays PASS,
+    removes the plane-2 "no consumers / safe to merge" wording (ADR-054)."""
+
+    PATH = "lambda/hello/handler.py"
+    SID = "python:lambda.hello.handler::handler"
+
+    def _reader(self):
+        return TestSymbolGraphConsumers._FakeSGR(
+            at_line=SimpleNamespace(target_symbol_id=self.SID),
+            callers_result=SimpleNamespace(sites=[SimpleNamespace(
+                repo="consumer", file_path="app/use.py", line=3,
+                source_symbol_id="x")], complete=True),
+            definitions_result=SimpleNamespace(sites=[SimpleNamespace(
+                repo="outcome-ops-ai-assist", file_path=self.PATH, line=1,
+                source_symbol_id="m",
+                signature={"params": [{"name": "event"}, {"name": "context"}]})],
+                complete=True),
+        )
+
+    @patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+           return_value=["ws-eng"])
+    def test_body_only_consumer_drops_plane2_pass_lines(self, _mock_scope):
+        with patch('breaking_changes_handler.query_vector_search', return_value=[]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 123, "bcarpio/outcome-ops-ai-assist",
+                [self.PATH], "query-kb-lambda",
+                anchors={self.PATH: [2]},
+                change_blocks={self.PATH: [_blk(removed=(2,), head=2)]},
+                head_texts={self.PATH:
+                            "def handler(event, context):\n    return 2\n"},
+                reader=self._reader(),
+            )
+        assert result["status"] == "PASS"
+        details = result["details"]
+        assert any("Behaviour changed (signature unchanged)" in d for d in details)
+        for line in (
+            "No direct consumers detected in knowledge base.",
+            "These may be new handlers, internal-only, or not yet documented.",
+            "Changes appear safe to merge.",
+        ):
+            assert line not in details
+        assert not any("safe to merge" in d for d in details)
+        assert any(d.startswith("Modified 1 file(s)") for d in details)
+
+
+class TestGoContractCompare:
+    """Go functions compare like every other language once the graph row
+    carries the Go signature the extractor now writes."""
+
+    def _run(self, head):
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=["ws1"]):
+            return check_breaking_changes(
+                "BREAKING_CHANGES", 9, f"acme/{_FIXTURE_REPO}", [_GO_PATH],
+                "query-kb-lambda",
+                anchors={_GO_PATH: [3]},
+                change_blocks={_GO_PATH: _blocks_for(_GO_PATH, _GO_BASE, head)},
+                head_texts={_GO_PATH: head},
+                reader=_base_graph_reader(_GO_PATH, _GO_BASE),
+            )
+
+    def test_go_head_signatures(self):
+        out = _head_signatures(_GO_PATH, _GO_BASE)
+        sig = out["go:mathx::Add"]
+        assert [(p.name, p.type) for p in sig.params] == [("a", "int"), ("b", "int")]
+        assert sig.returns == "int"
+
+    def test_go_parameter_added_is_changed_signature(self):
+        head = _GO_BASE.replace("func Add(a, b int) int", "func Add(a, b, factor int) int")
+        result = self._run(head)
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "Contract change with consumers in other repos (symbol graph)")
+        assert any("`go:mathx::Add` changed signature" in d for d in result["details"])
+        assert not any("Could not compare" in d for d in result["details"])
+
+    def test_go_result_change_is_changed_signature(self):
+        head = _GO_BASE.replace("func Add(a, b int) int", "func Add(a, b int) int64")
+        result = self._run(head)
+        assert result["status"] == "WARN"
+        assert any("`go:mathx::Add` changed signature" in d for d in result["details"])
+
+    def test_go_body_only_change_compares_equal(self):
+        head = _GO_BASE.replace("\treturn a * b\n", "\treturn b * a\n")
+        result = self._run(head)
+        assert result["status"] == "PASS"
+        assert any(
+            "`go:mathx::Multiply`: Behaviour changed (signature unchanged)" in d
+            for d in result["details"])
+        assert not any("Could not compare" in d for d in result["details"])
+
+    def test_pre_signature_go_row_still_fails_closed(self):
+        """A graph row ingested before Go signatures existed cannot compare."""
+        head = _GO_BASE.replace("func Add(a, b int) int", "func Add(a, b, factor int) int")
+        with patch('shared.pr_check_scope.resolve_pr_check_workspace_scope',
+                   return_value=["ws1"]):
+            result = check_breaking_changes(
+                "BREAKING_CHANGES", 9, f"acme/{_FIXTURE_REPO}", [_GO_PATH],
+                "query-kb-lambda",
+                anchors={_GO_PATH: [3]},
+                change_blocks={_GO_PATH: _blocks_for(_GO_PATH, _GO_BASE, head)},
+                head_texts={_GO_PATH: head},
+                reader=_base_graph_reader(_GO_PATH, _GO_BASE, with_signatures=False),
+            )
+        assert result["status"] == "WARN"
+        assert result["message"] == (
+            "Could not compare signature for go:mathx::Add - manual review")

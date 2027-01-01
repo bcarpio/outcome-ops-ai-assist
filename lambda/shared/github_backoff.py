@@ -19,6 +19,13 @@ Two interfaces:
 - `github_request(...)`: `requests` shape (used by analyze-pr, source_fetch).
 - `github_urllib_request(...)`: `urllib.request` shape (used by github-sync).
 
+Third interface:
+- `send_with_rate_limit_retry(...)`: wraps a caller-supplied zero-arg send
+  callable and retries ONLY rate-limit responses (429, or a 403 that carries
+  a rate-limit signal). Used for non-idempotent writes (comment POST/PATCH in
+  process-pr-check) where a blind 5xx retry could double-post. Bounded by
+  attempts, a per-sleep cap, and an optional shared `RetryBudget`.
+
 Env knobs:
 - GITHUB_BACKOFF_MAX_ATTEMPTS  default 5
 - GITHUB_BACKOFF_MAX_DELAY_S   default 60 (skip retry if Retry-After > this)
@@ -32,7 +39,7 @@ import random
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +62,8 @@ def _retry_delay(headers: Dict[str, str], attempt: int) -> Optional[float]:
 
     Precedence:
     1. Retry-After (RFC-standard 429/503 header) — highest priority.
-    2. X-RateLimit-Reset (GitHub-specific, epoch seconds) — when the primary
-       limit resets.
+    2. X-RateLimit-Reset (GitHub-specific, epoch seconds), only when
+       X-RateLimit-Remaining is 0 (the primary limit is spent).
     3. Fallback exponential backoff base=1s, cap=8s, jittered.
 
     Returns None if the wait would exceed `_max_delay_s()` (caller should give up).
@@ -69,9 +76,12 @@ def _retry_delay(headers: Dict[str, str], attempt: int) -> Optional[float]:
         except ValueError:
             pass
 
+    # The reset header rides on every GitHub response; it only means "wait
+    # until then" once the primary limit is spent (remaining == 0).
     reset = (headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset")
              or headers.get("X-RateLimit-Reset-At"))
-    if reset:
+    remaining = headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining")
+    if reset and str(remaining or "").strip() == "0":
         try:
             delay = max(0.0, float(reset) - time.time())
             return delay if delay <= _max_delay_s() else None
@@ -96,6 +106,141 @@ def _should_retry_status(status_code: int, body: str) -> bool:
         return True
     # 403 requires body-content check — permissions 403 shouldn't retry.
     return _looks_like_rate_limit(status_code, body)
+
+
+def _lower_headers(headers: Any) -> Dict[str, str]:
+    """Case-insensitive copy of a headers mapping; {} for anything else."""
+    if not isinstance(headers, Mapping):
+        return {}
+    return {str(k).lower(): v for k, v in headers.items()}
+
+
+def is_rate_limited(status_code: int, body: str, headers: Any = None) -> bool:
+    """Is this response a GitHub rate limit (primary or secondary)?
+
+    429 always is. A 403 is a rate limit when the body says so, when it
+    carries Retry-After (secondary limit), or when X-RateLimit-Remaining is
+    0 (primary limit). Any other 403 is a permissions error and must not be
+    retried.
+    """
+    if status_code == 429:
+        return True
+    if status_code != 403:
+        return False
+    if _looks_like_rate_limit(status_code, body):
+        return True
+    h = _lower_headers(headers)
+    if h.get("retry-after"):
+        return True
+    return str(h.get("x-ratelimit-remaining", "")).strip() == "0"
+
+
+def _rate_limit_delay(headers: Any, attempt: int) -> float:
+    """Seconds to wait before the next attempt after a rate-limit response.
+
+    Retry-After wins; then X-RateLimit-Reset (epoch seconds) when the primary
+    limit is exhausted; otherwise a doubling fallback starting at 20 s (GitHub
+    asks for at least a minute on a secondary limit with no Retry-After, so a
+    short jittered backoff would just hit the limit again).
+    """
+    h = _lower_headers(headers)
+    retry_after = h.get("retry-after")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except (TypeError, ValueError):
+            pass
+    # GitHub sends X-RateLimit-Reset on every response, so it only means
+    # "wait until then" when the primary limit is spent. A secondary-limit
+    # 403 with quota left falls through to the doubling fallback.
+    reset = h.get("x-ratelimit-reset")
+    if reset and str(h.get("x-ratelimit-remaining", "")).strip() == "0":
+        try:
+            return max(0.0, float(reset) - time.time())
+        except (TypeError, ValueError):
+            pass
+    return 20.0 * (2 ** (attempt - 1))
+
+
+class RetryBudget:
+    """Total seconds of rate-limit sleep shared across several calls.
+
+    One invocation can make many GitHub writes (summary comment plus one
+    review comment per inline finding); a per-call cap alone would let them
+    add up past the Lambda timeout.
+    """
+
+    def __init__(self, total_s: float) -> None:
+        self.total_s = float(total_s)
+        self.remaining_s = float(total_s)
+
+    def reset(self) -> None:
+        self.remaining_s = self.total_s
+
+    def take(self, delay_s: float) -> bool:
+        if delay_s > self.remaining_s:
+            return False
+        self.remaining_s -= delay_s
+        return True
+
+
+def send_with_rate_limit_retry(
+    send: Callable[[], Any],
+    *,
+    label: str,
+    max_attempts: int = 3,
+    max_delay_s: float = 60.0,
+    budget: Optional[RetryBudget] = None,
+    sleep: Optional[Callable[[float], None]] = None,
+    log: Optional[logging.Logger] = None,
+    log_prefix: str = "[github-backoff]",
+):
+    """Call `send()` and retry only while GitHub answers with a rate limit.
+
+    Returns the final response unchanged (success, non-rate-limit error, or
+    the last rate-limited response on give-up) so the caller's existing
+    `raise_for_status()` error path is untouched. Gives up early, without
+    sleeping, when the wait would exceed `max_delay_s` or the shared budget.
+    Exceptions raised by `send()` (connection errors, timeouts) propagate.
+    """
+    sleep_fn = sleep or time.sleep
+    log = log or logger
+    response = None
+    for attempt in range(1, max_attempts + 1):
+        response = send()
+        status = getattr(response, "status_code", None)
+        if not isinstance(status, int):
+            return response
+        text = getattr(response, "text", "")
+        headers = getattr(response, "headers", None)
+        if not is_rate_limited(status, text if isinstance(text, str) else "", headers):
+            return response
+        if attempt >= max_attempts:
+            log.warning(
+                "%s %s still rate limited (status=%d) after %d attempts; giving up",
+                log_prefix, label, status, attempt,
+            )
+            return response
+        delay = _rate_limit_delay(headers, attempt)
+        if delay > max_delay_s:
+            log.warning(
+                "%s %s rate limited (status=%d); wait %.1fs exceeds cap %.1fs, "
+                "giving up", log_prefix, label, status, delay, max_delay_s,
+            )
+            return response
+        if budget is not None and not budget.take(delay):
+            log.warning(
+                "%s %s rate limited (status=%d); wait %.1fs exceeds remaining "
+                "retry budget %.1fs, giving up",
+                log_prefix, label, status, delay, budget.remaining_s,
+            )
+            return response
+        log.warning(
+            "%s %s rate limited (status=%d); retry %d/%d in %.1fs",
+            log_prefix, label, status, attempt + 1, max_attempts, delay,
+        )
+        sleep_fn(delay)
+    return response
 
 
 # ---------------------------------------------------------------------------

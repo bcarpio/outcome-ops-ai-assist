@@ -1356,6 +1356,8 @@ def test_render_signature_helper_basic():
         returns="bool",
     )
     assert handler_module._render_signature(sig) == "(a: int, b) -> bool"
+    unnamed = Signature(params=(Param("", "int"), Param("", "string")))
+    assert handler_module._render_signature(unnamed) == "(int, string)"
 
 
 def test_render_graph_grounding_includes_signatures_when_present():

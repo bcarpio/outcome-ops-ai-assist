@@ -209,11 +209,11 @@ def extract_text_from_yaml(content: bytes) -> str:
     return content.decode("utf-8", errors="replace").strip()
 
 
-def extract_text_from_pdf_pypdf2(content: bytes) -> str:
-    """Extract text from PDF files using PyPDF2 (for text-based PDFs)."""
+def extract_text_from_pdf_pypdf(content: bytes) -> str:
+    """Extract text from PDF files using pypdf (for text-based PDFs)."""
     try:
         import io
-        from PyPDF2 import PdfReader
+        from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(content))
         text_parts = []
@@ -223,7 +223,7 @@ def extract_text_from_pdf_pypdf2(content: bytes) -> str:
                 text_parts.append(page_text)
         return "\n\n".join(text_parts).strip()
     except Exception as e:
-        logger.warning(f"Failed to extract PDF text with PyPDF2: {e}")
+        logger.warning(f"Failed to extract PDF text with pypdf: {e}")
         return ""
 
 
@@ -304,24 +304,24 @@ def extract_text_from_pdf(
 ) -> str:
     """Extract text from PDF with OCR fallback for scanned documents.
 
-    Tries PyPDF2 first (fast, free). Falls back to AWS Textract OCR
-    (~$1.50/1000 pages) when PyPDF2 extraction is insufficient.
+    Tries pypdf first (fast, free). Falls back to AWS Textract OCR
+    (~$1.50/1000 pages) when pypdf extraction is insufficient.
 
     Uses per-page character density to detect image-heavy PDFs (e.g. slide
-    decks) where PyPDF2 extracts some text but misses most content.
+    decks) where pypdf extracts some text but misses most content.
 
     ``force_textract`` bypasses the heuristic. Set by the caller for
     sources where visual content (tables, diagrams, signature pages,
-    screenshots) reliably carries business value that PyPDF2 drops --
+    screenshots) reliably carries business value that pypdf drops --
     all ``*_attachment`` sources (Salesforce, ServiceNow, Confluence,
-    Jira user-uploaded PDFs). PyPDF2 still runs as a fallback if
+    Jira user-uploaded PDFs). pypdf still runs as a fallback if
     Textract fails.
     """
     import io
-    from PyPDF2 import PdfReader
+    from pypdf import PdfReader
 
-    # Try PyPDF2 first (works for text-based PDFs)
-    text = extract_text_from_pdf_pypdf2(content)
+    # Try pypdf first (works for text-based PDFs)
+    text = extract_text_from_pdf_pypdf(content)
     extracted_len = len(text.strip()) if text else 0
 
     # Count pages to calculate extraction density
@@ -335,16 +335,16 @@ def extract_text_from_pdf(
     if force_textract and s3_bucket and s3_key:
         logger.info(
             f"Textract forced (attachment source): {s3_key} "
-            f"(PyPDF2 baseline: {extracted_len} chars, {page_count} pages)"
+            f"(pypdf baseline: {extracted_len} chars, {page_count} pages)"
         )
         textract_text = extract_text_from_pdf_textract(s3_bucket, s3_key)
-        # Prefer Textract; fall back to PyPDF2 only if Textract yielded
+        # Prefer Textract; fall back to pypdf only if Textract yielded
         # strictly less content (e.g. Textract failed and returned "").
         if textract_text and len(textract_text.strip()) >= extracted_len:
             return textract_text
         logger.warning(
             f"Textract returned {len(textract_text.strip()) if textract_text else 0} chars vs "
-            f"PyPDF2 {extracted_len}; using PyPDF2 as fallback"
+            f"pypdf {extracted_len}; using pypdf as fallback"
         )
         return text or ""
 
@@ -353,7 +353,7 @@ def extract_text_from_pdf(
     # image-heavy and needs OCR even if total chars > 50.
     if extracted_len > 50 and chars_per_page >= 200:
         logger.info(
-            f"PyPDF2 extraction sufficient: {extracted_len} chars from {page_count} pages "
+            f"pypdf extraction sufficient: {extracted_len} chars from {page_count} pages "
             f"({chars_per_page:.0f} chars/page)"
         )
         return text
@@ -361,7 +361,7 @@ def extract_text_from_pdf(
     # Fallback to Textract OCR for scanned/image-heavy PDFs
     if s3_bucket and s3_key:
         logger.info(
-            f"PyPDF2 extraction insufficient ({extracted_len} chars, {page_count} pages, "
+            f"pypdf extraction insufficient ({extracted_len} chars, {page_count} pages, "
             f"{chars_per_page:.0f} chars/page), attempting Textract OCR: {s3_key}"
         )
         textract_text = extract_text_from_pdf_textract(s3_bucket, s3_key)
@@ -475,7 +475,7 @@ def extract_text(
         s3_key: S3 object key (for Textract OCR fallback on PDFs)
         source: The upstream source (from parse_s3_key). ``*_attachment``
                 sources force Textract on PDFs to catch tables, diagrams,
-                signature pages, and screenshots that PyPDF2 drops. Native
+                signature pages, and screenshots that pypdf drops. Native
                 code-repo PDFs (source == "github" etc.) keep the fast
                 heuristic path.
 

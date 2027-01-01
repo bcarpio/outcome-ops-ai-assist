@@ -314,7 +314,7 @@ class TestAnalyzeCodeWithClaude:
             "lambda/handler.py",
             "+def handler(): pass",
             "Use Pydantic schemas",
-            "lambda",
+            "Python AWS Lambda entry point",
             usage_tracker
         )
 
@@ -345,7 +345,7 @@ class TestAnalyzeCodeWithClaude:
             "lambda/handler.py",
             "+def handler(): pass",
             "Use Pydantic schemas",
-            "lambda",
+            "Python AWS Lambda entry point",
             usage_tracker
         )
 
@@ -367,12 +367,13 @@ class TestAnalyzeCodeWithClaude:
 
         # Act: a governance check must fail CLOSED on a model error, not raise
         # and let the caller skip the file (which read as compliant).
-        result = analyze_code_with_claude("file.py", "+code", "standards", "lambda", usage_tracker)
+        result = analyze_code_with_claude("file.py", "+code", "standards", "Python module", usage_tracker)
 
         # Assert: fail-closed manual-review WARN, no fabricated violations
         assert result["compliant"] is False
         assert "manual review" in result["explanation"].lower()
         assert result["violations"] == []
+        assert result["analysis_failed"] is True
 
     @patch.object(bedrock_module, 'invoke_model')
     def test_analyze_code_with_claude_invalid_json_response(self, mock_invoke):
@@ -391,12 +392,13 @@ class TestAnalyzeCodeWithClaude:
         usage_tracker = bedrock_module.UsageTracker()
 
         # Act
-        result = analyze_code_with_claude("file.py", "+code", "standards", "lambda", usage_tracker)
+        result = analyze_code_with_claude("file.py", "+code", "standards", "Python module", usage_tracker)
 
         # Assert: unparseable response fails CLOSED (never guessed compliant)
         assert result["compliant"] is False
         assert "manual review" in result["explanation"].lower()
         assert result["violations"] == []
+        assert result["analysis_failed"] is True
 
 
 class TestCheckAdrCompliance:
@@ -413,7 +415,7 @@ class TestCheckAdrCompliance:
         """Test: All changed files are ADR compliant"""
         # Arrange
         mock_token.return_value = "token"
-        mock_query.return_value = {"answer": "Standards here", "sources": []}
+        mock_query.return_value = {"answer": "Standards here", "sources": [{"title": "ADR-004"}]}
         mock_fetch.return_value = "+new code"
         mock_analyze.return_value = {
             "compliant": True,
@@ -426,7 +428,7 @@ class TestCheckAdrCompliance:
             "ADR_COMPLIANCE",
             123,
             "owner/repo",
-            ["lambda/test/handler.py"],
+            ["lambda/orders/handler.py"],
             "query-kb-lambda",
             "/dev/github/token"
         )
@@ -447,7 +449,7 @@ class TestCheckAdrCompliance:
         """Test: Some files have ADR violations"""
         # Arrange
         mock_token.return_value = "token"
-        mock_query.return_value = {"answer": "Standards", "sources": []}
+        mock_query.return_value = {"answer": "Standards", "sources": [{"title": "ADR-004"}]}
         mock_fetch.return_value = "+code"
         mock_analyze.return_value = {
             "compliant": False,
@@ -460,7 +462,7 @@ class TestCheckAdrCompliance:
             "ADR_COMPLIANCE",
             123,
             "owner/repo",
-            ["lambda/test/handler.py"],
+            ["lambda/orders/handler.py"],
             "query-kb-lambda",
             "/dev/github/token"
         )
@@ -474,7 +476,7 @@ class TestCheckAdrCompliance:
     @mock_aws()
     @patch('adr_compliance_handler.get_github_token')
     def test_check_adr_compliance_no_relevant_files(self, mock_token):
-        """Test: No Lambda or Terraform files in PR"""
+        """Test: Docs-only PR is NOT_EVALUATED, never PASS"""
         # Arrange
         mock_token.return_value = "token"
 
@@ -490,8 +492,10 @@ class TestCheckAdrCompliance:
 
         # Assert
         assert result["checkType"] == "ADR_COMPLIANCE"
-        assert result["status"] == "PASS"
-        assert "follow" in result["message"].lower() or "pass" in result["status"].lower()
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: no source or infrastructure files changed"
+        assert result["details"] == []
+        mock_token.assert_not_called()
 
 
 def test_extract_adr_json_skips_prose_brace_snippet():
@@ -556,8 +560,7 @@ def test_adr_compliance_passes_provider_to_scope_resolvers(provider, repository,
         owners = stack.enter_context(patch(
             'shared.pr_check_scope.find_workspaces_for_repo', return_value=["ws-a"],
         ))
-        lam = stack.enter_context(patch.object(handler_module, 'analyze_lambda_handlers', return_value=empty))
-        stack.enter_context(patch.object(handler_module, 'analyze_terraform_files', return_value=empty))
+        lam = stack.enter_context(patch.object(handler_module, '_evaluate_files', return_value=empty))
         result = check_adr_compliance(
             "ADR_COMPLIANCE", 1, repository, ["lambda/x/handler.py"], "qkb", "/p",
             provider=provider, connection_id="c", **ado_kwargs,
@@ -582,8 +585,7 @@ def test_adr_compliance_scope_resolver_failure_falls_back_workspace_blind():
         stack.enter_context(patch(
             'shared.pr_check_scope.find_workspaces_for_repo', side_effect=RuntimeError("ddb"),
         ))
-        lam = stack.enter_context(patch.object(handler_module, 'analyze_lambda_handlers', return_value=empty))
-        stack.enter_context(patch.object(handler_module, 'analyze_terraform_files', return_value=empty))
+        lam = stack.enter_context(patch.object(handler_module, '_evaluate_files', return_value=empty))
         result = check_adr_compliance(
             "ADR_COMPLIANCE", 1, "group/project", ["lambda/x/handler.py"], "qkb", "/p",
             provider="gitlab", connection_id="c",
@@ -592,3 +594,272 @@ def test_adr_compliance_scope_resolver_failure_falls_back_workspace_blind():
     assert result["status"] == "PASS"
     assert lam.call_args.kwargs["workspace_ids"] is None
     assert lam.call_args.kwargs["workspace_id"] == ""
+
+
+# --- Every language (ADR-064) ---
+
+_SOURCES = [{"title": "standards doc"}]
+_JAVA_ENTRY_QUERY = (
+    "What are our coding standards for Java entry points such as handlers, "
+    "controllers and API endpoints? Include required patterns, error handling, "
+    "validation, logging, security and testing expectations. (spring)"
+)
+_LAMBDA_QUERY = (
+    "What are our Lambda handler standards? Include requirements for Pydantic "
+    "validation, error handling, documentation, and testing."
+)
+_TERRAFORM_QUERY = (
+    "What are our Terraform module standards? Include requirements for "
+    "terraform-aws-modules, version pinning, and naming conventions."
+)
+_COMPLIANT = {"compliant": True, "explanation": "ok", "suggestions": [], "violations": []}
+
+
+def _run(changed_files, *, query=None, analyze=None, fetch="@@ -0,0 +1,1 @@\n+x", **kwargs):
+    """Run check_adr_compliance on the GitHub path with the network patched."""
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(handler_module, 'get_github_token', return_value="tok"))
+        stack.enter_context(patch(
+            'shared.pr_check_scope.resolve_pr_check_workspace_scope', return_value=["ws-a"],
+        ))
+        stack.enter_context(patch(
+            'shared.pr_check_scope.find_workspaces_for_repo', return_value=["ws-a"],
+        ))
+        q = stack.enter_context(patch.object(
+            handler_module, 'query_knowledge_base',
+            **(query or {"return_value": {"answer": "std", "sources": _SOURCES}}),
+        ))
+        f = stack.enter_context(patch.object(
+            handler_module, 'fetch_pr_file_diff',
+            **({"side_effect": fetch} if isinstance(fetch, BaseException) else {"return_value": fetch}),
+        ))
+        a = stack.enter_context(patch.object(
+            handler_module, 'analyze_code_with_claude',
+            **(analyze or {"return_value": dict(_COMPLIANT)}),
+        ))
+        result = check_adr_compliance(
+            "ADR_COMPLIANCE", 7, "owner/repo", changed_files, "qkb", "/p", **kwargs,
+        )
+    return result, q, f, a
+
+
+def test_java_only_pr_is_evaluated_with_java_entry_point_query():
+    path = "src/main/java/com/acme/orders/OrderController.java"
+    verdict = {"compliant": False, "explanation": "missing input validation",
+               "suggestions": [], "violations": [{"line": 1, "message": "no validation"}]}
+    result, q, _, a = _run([path], analyze={"return_value": verdict})
+
+    assert q.call_count == 1
+    assert q.call_args.args[1] == _JAVA_ENTRY_QUERY
+    assert q.call_args.kwargs["workspace_ids"] == ["ws-a"]
+    assert a.call_args.args[0] == path
+    assert a.call_args.args[3] == "Java entry point (spring)"
+    assert result["status"] == "WARN"
+    assert result["message"] == "Found compliance issues in 1 of 1 evaluated files"
+    assert "missing input validation" in str(result["details"])
+    assert result["findings"][0]["path"] == path
+    assert result["findings"][0]["severity"] == "warning"
+    assert "Lambda" not in result["message"]
+
+
+def test_mixed_python_go_terraform_three_groups_with_parity_queries():
+    files = ["lambda/orders/handler.py", "internal/store/store.go", "terraform/main.tf"]
+    result, q, _, a = _run(files)
+
+    queries = [c.args[1] for c in q.call_args_list]
+    assert len(queries) == 3
+    assert _LAMBDA_QUERY in queries
+    assert _TERRAFORM_QUERY in queries
+    assert any(x.startswith("What are our coding standards for Go modules and libraries?") for x in queries)
+    labels = {c.args[0]: c.args[3] for c in a.call_args_list}
+    assert labels == {
+        "lambda/orders/handler.py": "Python AWS Lambda entry point",
+        "internal/store/store.go": "Go module",
+        "terraform/main.tf": "Terraform infrastructure file",
+    }
+    assert result["status"] == "PASS"
+    assert result["message"] == "All evaluated files follow ADR standards"
+
+
+def test_group_without_standards_is_unread_and_model_not_called():
+    def _kb(name, query, **kw):
+        if query == _TERRAFORM_QUERY:
+            return {"answer": "tf std", "sources": _SOURCES}
+        return {"answer": "", "sources": []}
+
+    files = ["src/lib/util.rs", "terraform/main.tf"]
+    result, _, _, a = _run(files, query={"side_effect": _kb})
+
+    assert [c.args[0] for c in a.call_args_list] == ["terraform/main.tf"]
+    assert result["status"] == "PASS"
+    assert result["message"] == "All evaluated files follow ADR standards (1 of 2 changed files evaluated)"
+    assert result["details"] == [
+        "- `src/lib/util.rs`: not evaluated (no standards found for Rust modules and libraries)"
+    ]
+
+
+def test_only_group_without_standards_is_not_evaluated():
+    result, _, _, a = _run(
+        ["src/lib/util.rs"], query={"return_value": {"answer": "", "sources": []}},
+    )
+    a.assert_not_called()
+    assert result["status"] == "NOT_EVALUATED"
+    assert result["message"] == "Not evaluated: no standards found for Rust modules and libraries"
+    assert result["details"] == [
+        "- `src/lib/util.rs`: not evaluated (no standards found for Rust modules and libraries)"
+    ]
+
+
+def test_file_cap_limits_analysis_and_reports_clause(monkeypatch):
+    monkeypatch.setenv("PR_CHECK_MAX_FILES_PER_CHECK", "2")
+    files = ["pkg/a/a.go", "pkg/b/b.go", "pkg/c/c.go"]
+    result, _, _, a = _run(files)
+
+    assert a.call_count == 2
+    assert result["status"] == "PASS"
+    assert result["message"].endswith("(2 of 3 changed files evaluated)")
+    assert result["details"] == [
+        "- `pkg/c/c.go`: not evaluated (over the per-check file limit of 2)"
+    ]
+
+
+def test_analysis_exception_on_only_file_is_not_evaluated():
+    result, _, _, _ = _run(
+        ["src/app/service.py"], analyze={"side_effect": RuntimeError("boom")},
+    )
+    assert result["status"] == "NOT_EVALUATED"
+    assert result["message"] == "Not evaluated: analysis failed"
+    assert result["details"] == ["- `src/app/service.py`: not evaluated (analysis failed)"]
+
+
+def test_fail_closed_analysis_result_counts_as_unread():
+    failed = {"compliant": False, "explanation": "could not parse; manual review required.",
+              "suggestions": [], "violations": [], "analysis_failed": True}
+    result, _, _, _ = _run(["src/app/service.py"], analyze={"return_value": failed})
+    assert result["status"] == "NOT_EVALUATED"
+    assert result["message"] == "Not evaluated: analysis failed"
+    assert result["findings"] == []
+
+
+def test_diff_unavailable_is_unread_and_others_still_evaluated():
+    def _fetch(repo, pr, path, token):
+        if path.endswith("broken.ts"):
+            raise Exception("GitHub API error: 502")
+        return "@@ -0,0 +1,1 @@\n+x"
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(handler_module, 'get_github_token', return_value="tok"))
+        stack.enter_context(patch('shared.pr_check_scope.resolve_pr_check_workspace_scope', return_value=None))
+        stack.enter_context(patch('shared.pr_check_scope.find_workspaces_for_repo', return_value=[]))
+        stack.enter_context(patch.object(
+            handler_module, 'query_knowledge_base', return_value={"answer": "s", "sources": _SOURCES},
+        ))
+        stack.enter_context(patch.object(handler_module, 'fetch_pr_file_diff', side_effect=_fetch))
+        stack.enter_context(patch.object(
+            handler_module, 'analyze_code_with_claude', return_value=dict(_COMPLIANT),
+        ))
+        result = check_adr_compliance(
+            "ADR_COMPLIANCE", 7, "o/r", ["src/ok.ts", "src/broken.ts"], "qkb", "/p",
+        )
+
+    assert result["status"] == "PASS"
+    assert result["message"] == "All evaluated files follow ADR standards (1 of 2 changed files evaluated)"
+    assert result["details"] == ["- `src/broken.ts`: not evaluated (diff unavailable)"]
+
+
+def test_standards_query_failure_marks_group_analysis_failed():
+    result, _, _, a = _run(
+        ["src/app/service.py"],
+        query={"side_effect": ClientError({"Error": {"Code": "X", "Message": "m"}}, "Invoke")},
+    )
+    a.assert_not_called()
+    assert result["status"] == "NOT_EVALUATED"
+    assert result["details"] == ["- `src/app/service.py`: not evaluated (analysis failed)"]
+
+
+def test_docs_only_pr_is_not_evaluated():
+    result, q, _, _ = _run(["README.md", "docs/guide.md"])
+    q.assert_not_called()
+    assert result["status"] == "NOT_EVALUATED"
+    assert result["message"] == "Not evaluated: no source or infrastructure files changed"
+
+
+def test_classifier_config_exclude_patterns_excludes_file():
+    result, _, _, a = _run(
+        ["generated/client.py", "src/app/service.py"],
+        classifier_config={"exclude_patterns": ["generated/*"]},
+    )
+    assert [c.args[0] for c in a.call_args_list] == ["src/app/service.py"]
+    assert result["status"] == "PASS"
+    assert result["message"] == "All evaluated files follow ADR standards"
+
+
+def test_warn_counts_bad_files_and_carries_clause(monkeypatch):
+    monkeypatch.setenv("PR_CHECK_MAX_FILES_PER_CHECK", "2")
+    bad = {"compliant": False, "explanation": "bad", "suggestions": ["fix it"], "violations": []}
+    verdicts = [bad, dict(_COMPLIANT)]
+    result, _, _, _ = _run(
+        ["app/models/a.rb", "app/models/b.rb", "app/models/c.rb"],
+        analyze={"side_effect": verdicts},
+    )
+    assert result["status"] == "WARN"
+    assert result["message"] == (
+        "Found compliance issues in 1 of 2 evaluated files (2 of 3 changed files evaluated)"
+    )
+    assert result["details"][:3] == ["**app/models/a.rb**: bad", "  Suggestions:", "  - fix it"]
+    assert result["details"][-1] == "- `app/models/c.rb`: not evaluated (over the per-check file limit of 2)"
+
+
+def test_generic_query_and_labels_for_roles():
+    from shared.source_files import classify_file
+
+    iac = classify_file("charts/web/templates/deploy.yaml")
+    assert handler_module._role_label(iac) == "infrastructure as code"
+    assert handler_module._file_label(iac) == "Helm infrastructure file"
+    assert handler_module._standards_query("helm", "infrastructure as code", None) == (
+        "What are our coding standards for Helm infrastructure as code? Include required "
+        "patterns, error handling, validation, logging, security and testing expectations."
+    )
+    entry = classify_file("cmd/api/routes.go")
+    assert handler_module._file_label(entry) == "Go entry point"
+
+
+def test_groups_ordered_by_size_then_key():
+    from shared.source_files import classify_files
+
+    cfs = classify_files(["z/a.rs", "pkg/a.go", "pkg/b.go", "lib/x.rb"])
+    groups = handler_module._group_files(cfs)
+    assert [[cf.path for cf in g] for g in groups] == [
+        ["pkg/a.go", "pkg/b.go"], ["lib/x.rb"], ["z/a.rs"],
+    ]
+
+
+def test_analysis_prompt_is_language_neutral():
+    with patch.object(handler_module, 'call_bedrock', return_value=('{"compliant": true}', {})) as cb:
+        out = analyze_code_with_claude("a/B.java", "+x", "STD", "Java module", bedrock_module.UsageTracker())
+    prompt = cb.call_args.kwargs["prompt"]
+    assert "You are analyzing a Java module" in prompt
+    assert "the requirements stated in the ADR STANDARDS above that apply to this file" in prompt
+    assert "Pydantic" not in prompt
+    assert cb.call_args.kwargs["max_tokens"] == 4000
+    assert cb.call_args.kwargs["temperature"] == 0.1
+    assert out["compliant"] is True
+    assert "analysis_failed" not in out
+
+
+def test_cap_exhausted_skips_whole_later_group_without_query(monkeypatch):
+    monkeypatch.setenv("PR_CHECK_MAX_FILES_PER_CHECK", "1")
+    result, q, _, _ = _run(["pkg/a.go", "terraform/main.tf"])
+    assert q.call_count == 1
+    assert result["message"] == "All evaluated files follow ADR standards (1 of 2 changed files evaluated)"
+    assert len(result["details"]) == 1
+    assert "over the per-check file limit of 1" in result["details"][0]
+
+
+def test_unknown_provider_returns_failure_warn():
+    result = check_adr_compliance(
+        "ADR_COMPLIANCE", 1, "o/r", ["src/app.py"], "qkb", "/p", provider="bitbucket",
+    )
+    assert result["status"] == "WARN"
+    assert result["message"] == "ADR compliance check failed"
+    assert "Unknown provider" in str(result["details"])

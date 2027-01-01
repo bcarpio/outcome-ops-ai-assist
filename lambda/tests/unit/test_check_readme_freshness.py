@@ -239,6 +239,18 @@ class TestExtractHandlerNames:
         # Assert
         assert result == ["hello"]
 
+    @pytest.mark.parametrize("path,name", [
+        ("src/main/java/com/acme/InvoiceController.java", "InvoiceController"),
+        ("cmd/worker/main.go", "worker"),
+        ("src/Api/Program.cs", "Api"),
+    ])
+    def test_extract_handler_names_other_languages(self, path, name):
+        assert extract_handler_names([path]) == [name]
+
+    def test_extract_handler_names_dedupes_in_order(self):
+        files = ["lambda/b/handler.py", "lambda/a/handler.py", "lambda/b/handler.py"]
+        assert extract_handler_names(files) == ["b", "a"]
+
     def test_extract_handler_names_empty_list(self):
         """Test: Handle empty file list"""
         # Arrange
@@ -667,9 +679,16 @@ class TestCheckReadmeFreshness:
     def test_configured_infra_dir(self, source):
         source._files = {
             ".outcomeops.yaml": b"infrastructure:\n  tool: cdk\n  directory: infra\n"}
+        # infra/app.ts counts through the configured directory; terraform/legacy.tf
+        # is Terraform the classifier recognizes anywhere (ADR-064).
         result = _run(["infra/app.ts", "terraform/legacy.tf"])
         assert result["status"] == "WARN"
-        assert any("Infrastructure files changed (1 file(s))" in d for d in result["details"])
+        assert any("Infrastructure files changed (2 file(s))" in d for d in result["details"])
+
+    def test_helm_chart_counts_as_infrastructure(self, source):
+        result = _run(["charts/api/Chart.yaml", "charts/api/templates/deployment.yaml"])
+        assert result["status"] == "WARN"
+        assert any("Infrastructure files changed (2 file(s))" in d for d in result["details"])
 
     @patch('readme_freshness_handler.analyze_readme_with_claude')
     def test_claude_path_gets_only_new_handlers(self, mock_analyze, source):
@@ -704,10 +723,15 @@ class TestCheckReadmeFreshness:
         assert result["details"][0] == "does not mention the new handler"
 
     def test_no_diff_available(self, source):
-        result = _run(["lambda/hello/handler.py", "README.md"])
-        assert result["status"] == "PASS"
-        assert result["message"] == "Documentation updated"
-        assert "README.md" in result["details"][0]
+        """Docs changed but no diff could be read: adequacy was never judged,
+        so the check is NOT_EVALUATED, never PASS (ADR-064)."""
+        result = _run(["lambda/hello/handler.py", "README.md", "docs/x.md"])
+        assert result["status"] == "NOT_EVALUATED"
+        assert result["message"] == "Not evaluated: diff unavailable"
+        assert result["details"] == [
+            "- `README.md`: not evaluated (diff unavailable)",
+            "- `docs/x.md`: not evaluated (diff unavailable)",
+        ]
 
     def test_diff_error_falls_back_to_warn(self, source):
         source._diff_error = RuntimeError("API error")
@@ -729,6 +753,66 @@ class TestCheckReadmeFreshness:
         updated = _run(["terraform/main.tf", "docs/HA.md"])
         assert updated["status"] == "WARN"
         assert "could not verify adequacy" in updated["message"]
+
+    # --- entry points in every language (ADR-064) ---
+
+    @patch('readme_freshness_handler.analyze_readme_with_claude')
+    def test_new_java_controller_asks_model(self, mock_analyze, source):
+        path = "src/main/java/com/acme/billing/InvoiceController.java"
+        source._diffs = {"README.md": "+Minor typo fix"}
+        mock_analyze.return_value = {"adequate": False, "explanation": "missing"}
+
+        result = _run([path, "README.md"], new_files={path})
+
+        assert result["status"] == "WARN"
+        assert mock_analyze.call_args.args[1] == ["InvoiceController"]
+
+    def test_new_java_controller_without_docs_warns(self, source):
+        path = "src/main/java/com/acme/billing/InvoiceController.java"
+        result = _run([path], new_files={path})
+        assert result["status"] == "WARN"
+        assert result["message"] == "Documentation not updated"
+        assert any("New entry points added (1 file(s))" in d for d in result["details"])
+        assert not any("Lambda handler" in d for d in result["details"])
+
+    def test_entry_point_newness_unknown_wording(self, source):
+        result = _run(["cmd/worker/main.go"])
+        assert result["status"] == "WARN"
+        assert any(
+            "Entry point files changed (1 file(s))" in d
+            and "could not determine whether any are new" in d
+            for d in result["details"]
+        )
+
+    @patch('readme_freshness_handler.analyze_readme_with_claude')
+    def test_new_go_main_named_by_cmd_dir(self, mock_analyze, source):
+        source._diffs = {"README.md": "+## worker"}
+        mock_analyze.return_value = {"adequate": True, "explanation": "documented"}
+
+        result = _run(
+            ["cmd/worker/main.go", "README.md"], new_files={"cmd/worker/main.go"})
+
+        assert result["status"] == "PASS"
+        assert mock_analyze.call_args.args[1] == ["worker"]
+
+    def test_modified_java_controller_not_a_trigger(self, source):
+        path = "src/main/java/com/acme/billing/InvoiceController.java"
+        result = _run([path], new_files=set())
+        assert result["status"] == "PASS"
+        assert result["message"] == "No new handlers or infrastructure changes detected"
+
+    def test_new_java_module_not_a_trigger(self, source):
+        path = "src/main/java/com/acme/billing/Invoice.java"
+        result = _run([path], new_files={path})
+        assert result["status"] == "PASS"
+
+    def test_classifier_config_excludes_entry_point(self, source):
+        path = "cmd/worker/main.go"
+        result = _run(
+            [path], new_files={path},
+            classifier_config={"exclude_patterns": ["cmd/*"]},
+        )
+        assert result["status"] == "PASS"
 
     def test_unknown_provider_raises(self, source):
         with pytest.raises(NotImplementedError):
@@ -825,5 +909,6 @@ def test_readme_freshness_passes_provider_to_owning_workspace_lookup(provider, r
             provider=provider, connection_id="c",
         )
 
-    assert result["status"] == "PASS"
+    # No doc diff could be read, so adequacy was not judged (ADR-064).
+    assert result["status"] == "NOT_EVALUATED"
     owners.assert_called_once_with(repository, provider=provider)

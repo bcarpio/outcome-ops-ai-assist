@@ -3,9 +3,17 @@
 """
 ADR Compliance check handler.
 
-Analyzes Lambda handlers and Terraform files against ADR standards using Claude.
-Fetches PR file diffs from GitHub or Azure DevOps and uses Bedrock Claude to
-analyze compliance.
+Evaluates every changed source and infrastructure-as-code file, in any
+language and repo layout, against the standards the knowledge base returns
+for that file's language and role (ADR-064). Files are routed by path with
+``shared.source_files``; what they must comply with is always retrieved,
+never hardcoded (ADR-007). Per-file diffs come from GitHub, Azure DevOps or
+GitLab and are analyzed with Bedrock Claude.
+
+The check never reports PASS over files it did not read: every skipped file
+is listed with its reason, the message carries a code-computed
+"(N of M changed files evaluated)" clause (ADR-032), and a check that read
+nothing returns ``NOT_EVALUATED``.
 """
 
 import json
@@ -35,7 +43,7 @@ logger.setLevel(logging.INFO)
 lambda_client = boto3.client("lambda")
 ssm_client = boto3.client("ssm")
 
-CheckStatus = Literal["PASS", "WARN", "FAIL"]
+CheckStatus = Literal["PASS", "WARN", "FAIL", "NOT_EVALUATED"]
 
 
 def get_github_token(parameter_name: str) -> str:
@@ -383,12 +391,17 @@ def analyze_code_with_claude(
     file_path: str,
     file_diff: str,
     standards: str,
-    file_type: Literal["lambda", "terraform"],
+    file_label: str,
     usage_tracker: UsageTracker,
     workspace_id: str = ""
 ) -> Dict[str, Any]:
     """
     Ask Claude to analyze code against ADR standards.
+
+    ``file_label`` is a human description of the file's language and role
+    (for example "Python AWS Lambda entry point", "Java module", "Terraform
+    infrastructure file"). The prompt carries no language-specific focus
+    list: the model looks only for requirements stated in ``standards``.
 
     Returns:
         dict with keys: compliant (bool), explanation (str),
@@ -397,16 +410,12 @@ def analyze_code_with_claude(
         violation and the 1-based RIGHT-side (post-change) line number of the
         offending added ("+") diff line, so the caller can post it as an inline
         PR comment. ``line`` is ``None`` when the model could not pin one.
+        When the model call fails or its response cannot be parsed, the dict
+        is fail-closed (``compliant`` False) and also carries
+        ``analysis_failed: True`` so the caller counts the file as not
+        evaluated rather than as read.
     """
-    file_type_label = "Lambda handler" if file_type == "lambda" else "Terraform file"
-
-    focus_areas = (
-        "Pydantic schemas, error handling, type safety, proper exports, logging"
-        if file_type == "lambda"
-        else "terraform-aws-modules usage, version pinning, KMS encryption, IAM policies, naming conventions"
-    )
-
-    prompt = f"""You are analyzing a {file_type_label} in a pull request to check compliance with our ADR standards.
+    prompt = f"""You are analyzing a {file_label} in a pull request to check compliance with our ADR standards.
 
 FILE: {file_path}
 
@@ -426,7 +435,7 @@ IMPORTANT RULES:
 2. Do NOT make assumptions about code not shown in the diff
 3. Do NOT hallucinate or invent code that isn't in the diff
 4. Focus on what's being ADDED (+ lines) in the diff
-5. Look for: {focus_areas}
+5. Look for: the requirements stated in the ADR STANDARDS above that apply to this file
 6. For EACH distinct ADR violation, record the exact line number of the
    offending ADDED ("+") line. Use the 1-based line number on the NEW
    (post-change / RIGHT) side of the file, as implied by the diff hunk
@@ -449,11 +458,11 @@ IMPORTANT: Only set compliant to false and provide suggestions/violations if the
 - Assumptions about code outside the diff
 
 Examples:
-- If code follows standards: {{"compliant": true, "explanation": "Handler uses Pydantic schemas and proper error handling", "suggestions": [], "violations": []}}
-- If missing standards: {{"compliant": false, "explanation": "Handler is missing Pydantic schema validation", "suggestions": ["Add a Pydantic model for request validation", "Add try-except error handling"], "violations": [{{"line": 17, "message": "Request body parsed with json.loads instead of a Pydantic model"}}, {{"line": 23, "message": "Handler body has no try-except error handling"}}]}}
+- If code follows standards: {{"compliant": true, "explanation": "Changes follow the validation and error-handling requirements in the standards", "suggestions": [], "violations": []}}
+- If missing standards: {{"compliant": false, "explanation": "Input is used without the validation the standards require", "suggestions": ["Validate the request input as the standards require", "Handle and log errors as the standards require"], "violations": [{{"line": 17, "message": "Request input is used without the validation required by the standards"}}, {{"line": 23, "message": "Error is swallowed instead of logged and handled as the standards require"}}]}}
 - If cannot determine from diff: {{"compliant": true, "explanation": "Changes maintain existing patterns, no violations detected in diff", "suggestions": [], "violations": []}}"""
 
-    logger.info(f"Calling Claude to analyze {file_type} compliance for {file_path}...")
+    logger.info(f"[adr-compliance] Calling Claude to analyze {file_label} compliance for {file_path}")
 
     try:
         response_text, usage = call_bedrock(
@@ -494,6 +503,7 @@ Examples:
             "explanation": "Could not parse automated ADR analysis (response may be truncated); manual review required.",
             "suggestions": [],
             "violations": [],
+            "analysis_failed": True,
         }
 
     except Exception as e:
@@ -507,20 +517,126 @@ Examples:
             "explanation": f"Automated ADR analysis could not complete ({e}); manual review required.",
             "suggestions": [],
             "violations": [],
+            "analysis_failed": True,
         }
 
 
-def analyze_lambda_handlers(
-    repository: str,
-    pr_number: int,
-    files: List[str],
+
+
+# Standards queries. The Python AWS Lambda and Terraform texts are kept
+# byte-identical to the original two-lane check so retrieval for those groups
+# is unchanged; every other language/role gets the generic query (ADR-064).
+LAMBDA_STANDARDS_QUERY = (
+    "What are our Lambda handler standards? Include requirements for Pydantic "
+    "validation, error handling, documentation, and testing."
+)
+TERRAFORM_STANDARDS_QUERY = (
+    "What are our Terraform module standards? Include requirements for "
+    "terraform-aws-modules, version pinning, and naming conventions."
+)
+
+ROLE_LABEL_ENTRY_POINT = "entry points such as handlers, controllers and API endpoints"
+ROLE_LABEL_MODULE = "modules and libraries"
+ROLE_LABEL_IAC = "infrastructure as code"
+
+# Fixed reason vocabulary for files the check did not read (ADR-064).
+REASON_DIFF_UNAVAILABLE = "diff unavailable"
+REASON_ANALYSIS_FAILED = "analysis failed"
+REASON_NO_EVALUABLE_FILES = "no source or infrastructure files changed"
+
+
+def _role_label(cf: Any) -> str:
+    """Role phrase used in the standards query and the no-standards reason."""
+    from shared.source_files import KIND_IAC, ROLE_ENTRY_POINT
+
+    if cf.kind == KIND_IAC:
+        return ROLE_LABEL_IAC
+    if cf.role == ROLE_ENTRY_POINT:
+        return ROLE_LABEL_ENTRY_POINT
+    return ROLE_LABEL_MODULE
+
+
+def _standards_query(language: Optional[str], role_label: str, hint: Optional[str]) -> str:
+    """KB query text for one (language, role, framework_hint) group."""
+    from shared.source_files import display_language
+
+    if language == "python" and hint == "aws-lambda":
+        return LAMBDA_STANDARDS_QUERY
+    if language == "terraform":
+        return TERRAFORM_STANDARDS_QUERY
+    query = (
+        f"What are our coding standards for {display_language(language)} {role_label}? "
+        "Include required patterns, error handling, validation, logging, security "
+        "and testing expectations."
+    )
+    if hint:
+        query += f" ({hint})"
+    return query
+
+
+def _file_label(cf: Any) -> str:
+    """Human description of a file for the analysis prompt."""
+    from shared.source_files import KIND_IAC, ROLE_ENTRY_POINT, display_language
+
+    lang = display_language(cf.language)
+    if cf.kind == KIND_IAC:
+        return f"{lang} infrastructure file"
+    if cf.role == ROLE_ENTRY_POINT:
+        if cf.framework_hint == "aws-lambda":
+            return f"{lang} AWS Lambda entry point"
+        if cf.framework_hint:
+            return f"{lang} entry point ({cf.framework_hint})"
+        return f"{lang} entry point"
+    return f"{lang} module"
+
+
+def _group_files(files: List[Any]) -> List[List[Any]]:
+    """Group classified files by (language, role, framework_hint).
+
+    Groups are ordered by size descending, then by key, so output is
+    deterministic. Files keep their input order inside a group.
+    """
+    groups: Dict[tuple, List[Any]] = {}
+    for cf in files:
+        groups.setdefault((cf.language, cf.role, cf.framework_hint), []).append(cf)
+    ordered = sorted(
+        groups.items(),
+        key=lambda kv: (-len(kv[1]), kv[0][0] or "", kv[0][1] or "", kv[0][2] or ""),
+    )
+    return [members for _, members in ordered]
+
+
+def _unread_detail(path: str, reason: str) -> str:
+    return f"- `{path}`: not evaluated ({reason})"
+
+
+def _evaluated_clause(n_read: int, n_total: int) -> str:
+    """Code-computed coverage clause (ADR-032); empty when every file was read."""
+    if n_read == n_total:
+        return ""
+    return f" ({n_read} of {n_total} changed files evaluated)"
+
+
+def _reason_summary(reasons: List[str]) -> str:
+    """Distinct reasons in first-seen order, joined for a NOT_EVALUATED message."""
+    seen: List[str] = []
+    for reason in reasons:
+        if reason not in seen:
+            seen.append(reason)
+    return "; ".join(seen)
+
+
+def _evaluate_files(
+    files: List[Any],
     query_kb_lambda_name: str,
-    github_token: Optional[str],
     usage_tracker: UsageTracker,
     *,
+    repository: str,
+    pr_number: int,
     workspace_ids: Optional[List[str]] = None,
     workspace_id: str = "",
     provider: str = "github",
+    github_token: Optional[str] = None,
     ado_org: Optional[str] = None,
     ado_project: Optional[str] = None,
     ado_repo: Optional[str] = None,
@@ -530,200 +646,137 @@ def analyze_lambda_handlers(
     base_sha: Optional[str] = None,
     head_sha: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Analyze Lambda handlers against ADR standards using Claude."""
-    # Filter for Lambda handler files (exclude tests, shared libs)
-    handler_files = [
-        f for f in files
-        if f.startswith("lambda/") and f.endswith("/handler.py")
-        and "/tests/" not in f
-    ]
+    """Evaluate classified source/IaC files against retrieved standards.
 
-    if not handler_files:
-        return {
-            "status": "PASS",
-            "message": "No Lambda handler files changed",
-            "details": [],
-            "findings": []
-        }
+    One KB query per (language, role, framework_hint) group, applied in group
+    order up to ``max_files_per_check()`` files. Every file that is not read
+    (over the cap, no standards for its group, diff unavailable, analysis
+    failed) is listed in ``details`` with its reason. Returns
+    ``{status, message, details, findings}``; all counts are computed here.
+    """
+    from shared.source_files import display_language, max_files_per_check
 
-    # Query KB for Lambda standards, scoped to the workspaces the
-    # ADR check should walk (repo's workspace + all is_global).
-    kb_result = query_knowledge_base(
-        query_kb_lambda_name,
-        "What are our Lambda handler standards? Include requirements for Pydantic validation, error handling, documentation, and testing.",
-        top_k=5,
-        workspace_ids=workspace_ids,
-    )
-
-    logger.info(f"Lambda KB Result: {kb_result['answer']}")
-
-    # Analyze each handler file with Claude
-    details = []
+    cap = max_files_per_check()
+    n_total = len(files)
+    order = {id(cf): i for i, cf in enumerate(files)}
+    unread: List[tuple] = []  # (input index, path, reason)
+    details: List[str] = []
     findings: List[Dict[str, Any]] = []
-    has_non_compliant = False
+    n_read = 0
+    n_bad = 0
+    budget = cap
 
-    for file in handler_files:
+    for group in _group_files(files):
+        selected, over = group[:budget], group[budget:]
+        budget -= len(selected)
+        for cf in over:
+            unread.append((order[id(cf)], cf.path, f"over the per-check file limit of {cap}"))
+        if not selected:
+            continue
+
+        head = selected[0]
+        role_label = _role_label(head)
+        query = _standards_query(head.language, role_label, head.framework_hint)
         try:
-            # Fetch file diff from the source provider
-            file_diff = _fetch_file_diff(
-                provider=provider,
-                file_path=file,
-                repository=repository,
-                pr_number=pr_number,
-                github_token=github_token,
-                ado_org=ado_org,
-                ado_project=ado_project,
-                ado_repo=ado_repo,
-                ado_access_token=ado_access_token,
-                gitlab_access_token=gitlab_access_token,
-                gitlab_base_url=gitlab_base_url,
-                base_sha=base_sha,
-                head_sha=head_sha,
+            kb_result = query_knowledge_base(
+                query_kb_lambda_name, query, top_k=5, workspace_ids=workspace_ids,
             )
-
-            # Analyze with Claude
-            analysis = analyze_code_with_claude(
-                file, file_diff, kb_result["answer"], "lambda", usage_tracker,
-                workspace_id=workspace_id,
-            )
-
-            if not analysis["compliant"]:
-                has_non_compliant = True
-                details.append(f"**{file}**: {analysis['explanation']}")
-                if analysis["suggestions"]:
-                    details.append("  Suggestions:")
-                    for suggestion in analysis["suggestions"]:
-                        details.append(f"  - {suggestion}")
-                # Line-anchored inline findings. Non-compliant file == WARN
-                # verdict for this advisory check, so severity is "warning".
-                findings.extend(
-                    _build_findings(file, file_diff, analysis, "warning")
-                )
-            # Don't show details for compliant files - keep output clean
-
         except Exception as e:
-            logger.error(f"Error analyzing {file}: {e}")
-            details.append(f"**{file}**: Analysis failed - {str(e)}")
+            logger.error(
+                f"[adr-compliance] Standards query failed for "
+                f"{display_language(head.language)} {role_label}: {str(e)}",
+                exc_info=True,
+            )
+            for cf in selected:
+                unread.append((order[id(cf)], cf.path, REASON_ANALYSIS_FAILED))
+            continue
 
-    # Determine overall status
-    if has_non_compliant:
-        status = "WARN"  # Use WARN for advisory-only
-        message = f"Found compliance issues in Lambda handlers"
-    else:
+        if not kb_result.get("sources"):
+            reason = f"no standards found for {display_language(head.language)} {role_label}"
+            logger.info(f"[adr-compliance] {reason}; skipping {len(selected)} file(s)")
+            for cf in selected:
+                unread.append((order[id(cf)], cf.path, reason))
+            continue
+
+        standards = kb_result.get("answer", "")
+        logger.info(
+            f"[adr-compliance] Standards for {display_language(head.language)} "
+            f"{role_label}: {standards}"
+        )
+
+        for cf in selected:
+            try:
+                file_diff = _fetch_file_diff(
+                    provider=provider,
+                    file_path=cf.path,
+                    repository=repository,
+                    pr_number=pr_number,
+                    github_token=github_token,
+                    ado_org=ado_org,
+                    ado_project=ado_project,
+                    ado_repo=ado_repo,
+                    ado_access_token=ado_access_token,
+                    gitlab_access_token=gitlab_access_token,
+                    gitlab_base_url=gitlab_base_url,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                )
+            except Exception as e:
+                logger.error(f"[adr-compliance] Diff unavailable for {cf.path}: {str(e)}")
+                unread.append((order[id(cf)], cf.path, REASON_DIFF_UNAVAILABLE))
+                continue
+
+            try:
+                analysis = analyze_code_with_claude(
+                    cf.path, file_diff, standards, _file_label(cf), usage_tracker,
+                    workspace_id=workspace_id,
+                )
+                if analysis.get("analysis_failed"):
+                    raise RuntimeError(analysis.get("explanation", "analysis failed"))
+                file_findings: List[Dict[str, Any]] = []
+                if not analysis["compliant"]:
+                    # Line-anchored inline findings. Non-compliant file == WARN
+                    # verdict for this advisory check, so severity is "warning".
+                    file_findings = _build_findings(cf.path, file_diff, analysis, "warning")
+            except Exception as e:
+                logger.error(
+                    f"[adr-compliance] Analysis failed for {cf.path}: {str(e)}",
+                    exc_info=True,
+                )
+                unread.append((order[id(cf)], cf.path, REASON_ANALYSIS_FAILED))
+                continue
+
+            n_read += 1
+            if not analysis["compliant"]:
+                n_bad += 1
+                details.append(f"**{cf.path}**: {analysis['explanation']}")
+                suggestions = analysis.get("suggestions") or []
+                if suggestions:
+                    details.append("  Suggestions:")
+                    for suggestion in suggestions:
+                        details.append(f"  - {suggestion}")
+                findings.extend(file_findings)
+            # Compliant files add no details -- keep output clean.
+
+    unread.sort(key=lambda u: u[0])
+    details.extend(_unread_detail(path, reason) for _, path, reason in unread)
+    clause = _evaluated_clause(n_read, n_total)
+
+    if n_bad:
+        status = "WARN"  # advisory check
+        message = f"Found compliance issues in {n_bad} of {n_read} evaluated files{clause}"
+    elif n_read:
         status = "PASS"
-        message = f"All Lambda handlers follow ADR standards"
+        message = f"All evaluated files follow ADR standards{clause}"
+    else:
+        status = "NOT_EVALUATED"
+        message = f"Not evaluated: {_reason_summary([r for _, _, r in unread])}"
 
     return {
         "status": status,
         "message": message,
         "details": details,
-        "findings": findings
-    }
-
-
-def analyze_terraform_files(
-    repository: str,
-    pr_number: int,
-    files: List[str],
-    query_kb_lambda_name: str,
-    github_token: Optional[str],
-    usage_tracker: UsageTracker,
-    *,
-    workspace_ids: Optional[List[str]] = None,
-    workspace_id: str = "",
-    provider: str = "github",
-    ado_org: Optional[str] = None,
-    ado_project: Optional[str] = None,
-    ado_repo: Optional[str] = None,
-    ado_access_token: Optional[str] = None,
-    gitlab_access_token: Optional[str] = None,
-    gitlab_base_url: Optional[str] = None,
-    base_sha: Optional[str] = None,
-    head_sha: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Analyze Terraform files against module standards using Claude."""
-    terraform_files = [f for f in files if f.startswith("terraform/") and f.endswith(".tf")]
-
-    if not terraform_files:
-        return {
-            "status": "PASS",
-            "message": "No Terraform files changed",
-            "details": [],
-            "findings": []
-        }
-
-    # Query KB for Terraform standards, scoped to the workspaces the
-    # ADR check should walk (repo's workspace + all is_global).
-    kb_result = query_knowledge_base(
-        query_kb_lambda_name,
-        "What are our Terraform module standards? Include requirements for terraform-aws-modules, version pinning, and naming conventions.",
-        top_k=5,
-        workspace_ids=workspace_ids,
-    )
-
-    logger.info(f"Terraform KB Result: {kb_result['answer']}")
-
-    # Analyze each Terraform file with Claude
-    details = []
-    findings: List[Dict[str, Any]] = []
-    has_non_compliant = False
-
-    for file in terraform_files:
-        try:
-            # Fetch file diff from the source provider
-            file_diff = _fetch_file_diff(
-                provider=provider,
-                file_path=file,
-                repository=repository,
-                pr_number=pr_number,
-                github_token=github_token,
-                ado_org=ado_org,
-                ado_project=ado_project,
-                ado_repo=ado_repo,
-                ado_access_token=ado_access_token,
-                gitlab_access_token=gitlab_access_token,
-                gitlab_base_url=gitlab_base_url,
-                base_sha=base_sha,
-                head_sha=head_sha,
-            )
-
-            # Analyze with Claude
-            analysis = analyze_code_with_claude(
-                file, file_diff, kb_result["answer"], "terraform", usage_tracker,
-                workspace_id=workspace_id,
-            )
-
-            if not analysis["compliant"]:
-                has_non_compliant = True
-                details.append(f"**{file}**: {analysis['explanation']}")
-                if analysis["suggestions"]:
-                    details.append("  Suggestions:")
-                    for suggestion in analysis["suggestions"]:
-                        details.append(f"  - {suggestion}")
-                # Line-anchored inline findings. Non-compliant file == WARN
-                # verdict for this advisory check, so severity is "warning".
-                findings.extend(
-                    _build_findings(file, file_diff, analysis, "warning")
-                )
-            # Don't show details for compliant files - keep output clean
-
-        except Exception as e:
-            logger.error(f"Error analyzing {file}: {e}")
-            details.append(f"**{file}**: Analysis failed - {str(e)}")
-
-    # Determine overall status
-    if has_non_compliant:
-        status = "WARN"
-        message = f"Found compliance issues in Terraform files"
-    else:
-        status = "PASS"
-        message = f"All Terraform files follow module standards"
-
-    return {
-        "status": status,
-        "message": message,
-        "details": details,
-        "findings": findings
+        "findings": findings,
     }
 
 
@@ -740,25 +793,33 @@ def check_adr_compliance(
     ado_org: str | None = None,
     ado_project: str | None = None,
     ado_repo: str | None = None,
+    classifier_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
-    ADR Compliance check handler.
+    ADR Compliance check handler (ADR-064).
 
-    Checks:
-    - Lambda handlers follow ADR standards (Pydantic validation, error handling, documentation)
-    - Terraform files follow module standards (terraform-aws-modules, version pinning)
-    - Uses Claude to analyze actual code diffs against KB standards
+    Classifies every changed file by path (``shared.source_files``, with the
+    repo's ``classifier_config``), keeps source and infrastructure-as-code
+    files in any language, groups them by (language, role, framework hint),
+    retrieves standards for each group from the knowledge base, and asks
+    Claude whether each file's diff follows them.
+
+    Status: WARN when any evaluated file is non-compliant (advisory); PASS
+    when at least one file was read and all were compliant; NOT_EVALUATED
+    when no file was read. Files not read are listed in ``details`` with a
+    fixed-vocabulary reason, and the message carries a code-computed
+    "(N of M changed files evaluated)" clause when any were skipped.
 
     Provider-aware: on ``provider="github"`` fetches per-file diffs
     via GitHub's server-side unified-diff endpoint. On
-    ``provider="azure_devops"`` refreshes the customer's ADO OAuth
+    ``provider="azure_devops"`` / ``"gitlab"`` refreshes the customer's
     token, fetches PR head/base commit SHAs via
     ``shared.pr_metadata.fetch_pr_metadata``, then computes each
     file's diff client-side from base+head file bytes via
     ``shared.pr_diff.compute_file_diff``.
     """
     logger.info(
-        f"Running ADR compliance check for PR #{pr_number} "
+        f"[adr-compliance] Running ADR compliance check for PR #{pr_number} "
         f"(provider={provider})"
     )
 
@@ -766,6 +827,20 @@ def check_adr_compliance(
     usage_tracker = UsageTracker()
 
     try:
+        from shared.source_files import ClassifierConfig, classify_files, is_evaluable
+
+        cfg = ClassifierConfig.from_dict(classifier_config)
+        files = [cf for cf in classify_files(changed_files or [], cfg) if is_evaluable(cf)]
+        if not files:
+            return {
+                "checkType": check_type,
+                "status": "NOT_EVALUATED",
+                "message": f"Not evaluated: {REASON_NO_EVALUABLE_FILES}",
+                "details": [],
+                "findings": [],
+                "usage": usage_tracker,
+            }
+
         # Provider-specific auth + PR context prep.
         github_token: Optional[str] = None
         ado_access_token: Optional[str] = None
@@ -840,64 +915,32 @@ def check_adr_compliance(
                 f"{ws_exc}"
             )
 
-        # Analyze Lambda handlers and Terraform files with Claude
-        lambda_result = analyze_lambda_handlers(
-            repository, pr_number, changed_files, query_kb_lambda_name,
-            github_token, usage_tracker,
+        result = _evaluate_files(
+            files, query_kb_lambda_name, usage_tracker,
+            repository=repository,
+            pr_number=pr_number,
             workspace_ids=workspace_ids,
             workspace_id=owning_ws,
             provider=provider,
+            github_token=github_token,
             ado_org=ado_org, ado_project=ado_project, ado_repo=ado_repo,
             ado_access_token=ado_access_token,
             gitlab_access_token=gitlab_access_token,
             gitlab_base_url=gitlab_base_url,
             base_sha=base_sha, head_sha=head_sha,
-        )
-
-        terraform_result = analyze_terraform_files(
-            repository, pr_number, changed_files, query_kb_lambda_name,
-            github_token, usage_tracker,
-            workspace_ids=workspace_ids,
-            workspace_id=owning_ws,
-            provider=provider,
-            ado_org=ado_org, ado_project=ado_project, ado_repo=ado_repo,
-            ado_access_token=ado_access_token,
-            gitlab_access_token=gitlab_access_token,
-            gitlab_base_url=gitlab_base_url,
-            base_sha=base_sha, head_sha=head_sha,
-        )
-
-        # Combine results
-        all_details = lambda_result["details"] + terraform_result["details"]
-        all_findings = (
-            lambda_result.get("findings", []) + terraform_result.get("findings", [])
-        )
-
-        # Determine overall status (FAIL > WARN > PASS)
-        if lambda_result["status"] == "FAIL" or terraform_result["status"] == "FAIL":
-            overall_status = "FAIL"
-        elif lambda_result["status"] == "WARN" or terraform_result["status"] == "WARN":
-            overall_status = "WARN"
-        else:
-            overall_status = "PASS"
-
-        message = (
-            "All files follow ADR standards"
-            if overall_status == "PASS"
-            else f"{lambda_result['message']}. {terraform_result['message']}"
         )
 
         return {
             "checkType": check_type,
-            "status": overall_status,
-            "message": message,
-            "details": all_details,
-            "findings": all_findings,
-            "usage": usage_tracker
+            "status": result["status"],
+            "message": result["message"],
+            "details": result["details"],
+            "findings": result.get("findings", []),
+            "usage": usage_tracker,
         }
 
     except Exception as e:
-        logger.error(f"Error in ADR compliance check: {e}", exc_info=True)
+        logger.error(f"[adr-compliance] Unexpected error: {str(e)}", exc_info=True)
         return {
             "checkType": check_type,
             "status": "WARN",

@@ -329,6 +329,9 @@ module "process_pr_check_lambda" {
     GITLAB_CLIENT_ID               = var.gitlab_client_id
     GITLAB_CLIENT_SECRET_SSM_PARAM = local.gitlab_secret_ssm_path
     GITLAB_INSTANCES               = local.gitlab_instances_env
+
+    # ADR-064: per-check file limit; files past it are reported as not evaluated.
+    PR_CHECK_MAX_FILES_PER_CHECK = tostring(var.pr_check_max_files_per_check)
     },
     # HA dual-write: emit replication events for the check-result row.
     local.ha_writer_env,
