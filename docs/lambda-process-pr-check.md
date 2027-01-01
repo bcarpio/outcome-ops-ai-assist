@@ -26,7 +26,13 @@ The process-pr-check Lambda function is the **worker** in the PR analysis system
   "checkType": "ADR_COMPLIANCE",
   "pr_number": 123,
   "repository": "owner/repo",
-  "changedFiles": ["lambda/new-handler/handler.py", "terraform/main.tf"]
+  "changedFiles": ["lambda/new-handler/handler.py", "terraform/main.tf"],
+  "classifier_config": {
+    "source_roots": [],
+    "exclude_patterns": [],
+    "infra_dir": "terraform",
+    "infra_tool": "terraform"
+  }
 }
 ```
 
@@ -35,6 +41,10 @@ The process-pr-check Lambda function is the **worker** in the PR analysis system
 - `pr_number` must be a positive integer
 - `repository` must be in format `owner/repo`
 - `changedFiles` must be an array of file paths
+- `classifier_config` (alias `classifierConfig`) is optional: the repo's
+  classifier settings from `.outcomeops.yaml`, built by analyze-pr. Absent,
+  including on messages queued before the field existed, means classifier
+  defaults. It is passed to every check except license compliance.
 
 ## Check Handlers
 
@@ -59,15 +69,61 @@ repo row for the PR's provider (GitHub, GitLab, or Azure DevOps). No workspace
 id is configured; the resolved scope is logged once per check as
 `[pr_check_scope] <check> scope for <provider>:<repo>: [ids]`.
 
+### Files each check reads (ADR-064)
+
+Every check except license compliance classifies the changed files with
+`lambda/shared/source_files.py` (path only, one file at a time, so a polyglot
+PR is handled per file) and reads the files it was triggered for. A check
+never reports PASS over files it did not read:
+
+- **Read at least one file:** PASS, WARN or FAIL over the files read. If any
+  triggered file was not read, the message ends with
+  `(N of M changed files evaluated)` and the details list each unread file as
+  ``- `path`: not evaluated (reason)``.
+- **Read none:** status `NOT_EVALUATED`, shown with the info glyph, message
+  `Not evaluated: <reasons joined by "; ">`, and the same per-file lines.
+- A failure while analyzing one file counts as that file not being read.
+- Counts are computed in code, never by the model (ADR-032).
+
+Reasons:
+
+| Reason | Check |
+|---|---|
+| `no source or infrastructure files changed` | ADR compliance |
+| `over the per-check file limit of {cap}` | ADR compliance, architectural duplication |
+| `no standards found for {Language} {role label}` | ADR compliance |
+| `diff unavailable` | ADR compliance, architectural duplication, README freshness |
+| `analysis failed` | ADR compliance, breaking changes |
+| `no entry points changed` | architectural duplication, breaking changes, test coverage |
+| `no symbol-graph extractor for {Language}` | breaking changes |
+| `symbol graph unavailable` | breaking changes |
+| `no test convention known for {Language}` | test coverage |
+
+Role labels: `entry points such as handlers, controllers and API endpoints`,
+`modules and libraries`, `infrastructure as code`.
+
+**Per-check file limit:** ADR compliance and architectural duplication read at
+most `PR_CHECK_MAX_FILES_PER_CHECK` files per check (tfvar
+`pr_check_max_files_per_check`, default 25). The rest are listed as over the
+limit.
+
 ### 1. ADR Compliance (`adr_compliance.py`)
 
-**Purpose:** Verify Lambda handlers and Terraform files follow documented architectural standards
+**Purpose:** Verify changed source and IaC files, in any language, follow the
+standards in the knowledge base
 
 **Analysis Method:**
-- Queries knowledge base for relevant ADR standards
-- Fetches unified diff for changed files from GitHub API
-- Uses Claude to analyze code against standards
-- Returns PASS/WARN/FAIL with detailed findings
+- Groups the changed source and IaC files by language, role and framework
+  hint (for example Python AWS Lambda entry points, Java Spring controllers,
+  TypeScript modules, Terraform)
+- Queries the knowledge base for each group's standards (for example "What are
+  our coding standards for Java entry points such as handlers, controllers and
+  API endpoints?"); a group with no standards found is listed as not evaluated
+- Fetches the unified diff for each file from the provider API
+- Uses Claude, with a language-neutral prompt, to judge each file against its
+  group's standards
+- Returns WARN "Found compliance issues in N of M evaluated files", PASS "All
+  evaluated files follow ADR standards", or NOT_EVALUATED
 
 **Dependencies:**
 - Knowledge base (via query-kb Lambda)
@@ -79,9 +135,12 @@ id is configured; the resolved scope is logged once per check as
 **Purpose:** Identify similar functionality across repositories that could be consolidated
 
 **Analysis Method:**
+- Evaluates added or modified entry points in every language (up to the
+  per-check file limit)
 - Summarizes PR functionality using Claude
-- Queries knowledge base for similar handlers within the read scope (not every
-  workspace in the deployment)
+- Queries the knowledge base for similar code within the read scope (not every
+  workspace in the deployment), across every code-map summary type
+  (`shared.retrieval.CODE_MAP_TYPES`), not only Python handler groups
 - Uses Claude to compare PR summary with existing code
 - Returns findings if duplicates detected
 
@@ -95,7 +154,10 @@ id is configured; the resolved scope is logged once per check as
 **Purpose:** Report changes to contracts that other repos depend on (ADR-054)
 
 **Analysis Method:**
-- Resolves the changed symbols on the base side of the diff from the symbol graph
+- Resolves the changed symbols on the base side of the diff from the symbol graph.
+  The graph stores where each symbol starts, not where it ends, so an insertion
+  whose added lines begin a new definition (per a parse of the head file) is a
+  new sibling, not a change to the symbol above it
 - Finds their callers and importers within the consumer scope; callers in the
   same repo are not consumers, because they ship in the same deploy
 - For a consumer in another repo, compares the symbol's base signature (from the
@@ -103,23 +165,40 @@ id is configured; the resolved scope is logged once per check as
   - Changed or removed signature: WARN naming the consuming repos
   - Body-only change: listed in the details as a behaviour change, no WARN
   - Signature that cannot be compared: WARN "could not compare signature,
-    manual review" (fail closed)
-- If consumers cannot be determined at all, reports "manual review" rather than
-  safe
+    manual review" (fail closed). Go symbols compare once their repo has been
+    re-ingested with signature extraction; rows written before that fail closed
+- A symbol-graph consumer is never listed next to the heuristic's "safe to
+  merge" wording
+- If consumers cannot be determined at all, reports WARN "Consumer analysis
+  incomplete - manual review required" rather than safe
+- The low-confidence heuristic covers entry points and IaC in every language.
+  It never claims safety on its own (ADR-054): with no symbol-graph coverage a
+  PASS reads "No consumers found by the low-confidence heuristic (no
+  symbol-graph coverage for these files)", and a symbol-graph PASS that relied
+  on the heuristic for some files appends `(heuristic only for: <paths>)`
+- Modules in a language with no symbol-graph extractor are listed as not
+  evaluated
 
 **Dependencies:**
 - Symbol graph (DynamoDB, via `shared.symbol_graph_reader`)
 - Symbol-graph extractor, bundled with this Lambda (for head signatures)
 - Provider API (GitHub, GitLab, Azure DevOps) for diffs and head file content
 - Knowledge base (via query-kb Lambda) for the supplementary, low-confidence
-  handler-consumer search (ADR-054 keeps it only as a supplement)
+  entry-point and infrastructure consumer search (ADR-054 keeps it only as a
+  supplement)
 
 ### 4. README Freshness (`readme_freshness.py`)
 
-**Purpose:** Ensure the documentation covers new handlers and infrastructure changes
+**Purpose:** Ensure the documentation covers new entry points and infrastructure changes
 
 **Analysis Method:**
-- Detects new Lambda handlers (files absent at the PR base) and changed infrastructure files
+- Detects new entry points in any language (files absent at the PR base) and
+  changed infrastructure files: anything under `infrastructure.directory`, plus
+  IaC the classifier recognizes anywhere (Helm, Kubernetes, CloudFormation,
+  Terraform)
+- Returns PASS "No new handlers or infrastructure changes detected" when there
+  is nothing to document, and NOT_EVALUATED ("diff unavailable") when a
+  documentation change's diff cannot be read
 - Treats any README file plus the repo's declared doc locations as documentation
 - Uses Claude to judge whether the changed documentation covers the changes
 - Returns WARN if no documentation changed, or the change looks inadequate
@@ -144,15 +223,29 @@ README files count anywhere in the repo. Without the file, the defaults apply.
 
 ### 5. Test Coverage (`test_coverage.py`)
 
-**Purpose:** Verify new Lambda handlers have corresponding test files
+**Purpose:** Verify changed entry points have corresponding test files
 
 **Analysis Method:**
-- Extracts handler names from file paths (e.g., `lambda/hello/handler.py` → `hello`)
-- Checks if test files contain handler name
-- Returns WARN if tests missing
+- Explicit `.outcomeops.yaml` `testing` patterns win when present
+- Otherwise each changed entry point is checked with its own language's
+  default test conventions: Python, Java, Kotlin, Scala, C#, TypeScript,
+  JavaScript, Go, Ruby, PHP. An entry point in any other language is listed as
+  `no test convention known for {Language}`
+- Extracts the unit name from the path (e.g., `lambda/hello/handler.py` →
+  `hello`, `OrderController.java` → `OrderController`) and looks for a matching
+  test file among all test files in the repo
+- Returns FAIL if tests are missing and either a testing ADR is cited
+  (`(ADR-xxx violation)`) or `.outcomeops.yaml` `testing` config requires them
+- Returns WARN ("N source file(s) missing tests expected by Java default
+  conventions") when only the language's default conventions expect the test
+- Returns NOT_EVALUATED if no entry point could be evaluated
+- Cites an ADR only when a retrieved source is a testing ADR, never from the
+  answer text, and does not quote a knowledge-base answer that says it has no
+  testing standards
 
 **Dependencies:**
-- None (simple pattern matching)
+- Provider API (for `.outcomeops.yaml` and the repo file list)
+- Knowledge base (for the organization's testing standards)
 
 ### 6. License Compliance (`license_compliance.py`)
 
@@ -257,7 +350,7 @@ POST /repos/{owner}/{repo}/issues/{pr_number}/comments
 
 **PASS:**
 ```markdown
-:white_check_mark: **ADR COMPLIANCE**: All files follow ADR standards
+:white_check_mark: **ADR COMPLIANCE**: All evaluated files follow ADR standards
 
 **Details:**
 lambda/new-handler/handler.py: Uses Pydantic schemas
@@ -276,13 +369,24 @@ Infrastructure files changed (1 file(s)) but no documentation was updated (looke
 _Check completed at 2025-01-15T10:00:00Z_
 ```
 
-**FAIL:**
+**NOT_EVALUATED:**
 ```markdown
-:x: **ADR COMPLIANCE**: 2 file(s) do not follow ADR standards
+:information_source: **ADR COMPLIANCE**: Not evaluated: no standards found for Rust modules and libraries
+
+**Details:**
+- `src/parser.rs`: not evaluated (no standards found for Rust modules and libraries)
+
+_Check completed at 2025-01-15T10:00:00Z_
+```
+
+**WARN (partial read):** ADR compliance is advisory, so its findings are WARN, not FAIL.
+```markdown
+:warning: **ADR COMPLIANCE**: Found compliance issues in 2 of 2 evaluated files (2 of 3 changed files evaluated)
 
 **Details:**
 lambda/new-handler/handler.py: Missing Pydantic schema validation
 terraform/main.tf: Does not follow naming conventions
+- `src/parser.rs`: not evaluated (no standards found for Rust modules and libraries)
 
 _Check completed at 2025-01-15T10:00:00Z_
 ```
@@ -297,12 +401,14 @@ _Check completed at 2025-01-15T10:00:00Z_
   "SK": "CHECK#adr_compliance",
   "checkType": "ADR_COMPLIANCE",
   "status": "PASS",
-  "message": "All files follow ADR standards",
+  "message": "All evaluated files follow ADR standards",
   "details": ["Handler uses Pydantic schemas"],
   "timestamp": "2025-01-15T10:00:00Z",
   "commentUrl": "https://github.com/owner/repo/pull/123#issuecomment-456"
 }
 ```
+
+`status` is one of `PASS`, `WARN`, `FAIL`, `NOT_EVALUATED`.
 
 **Access pattern:**
 - Query all check results for a PR: `PK = "PR#123" AND SK BEGINS_WITH "CHECK#"`
@@ -355,7 +461,7 @@ INFO - Fetching PR diff from GitHub for 2 files
 INFO - Analyzing code with Claude Sonnet 4.5
 INFO - Stored check result: PR#123 / CHECK#adr_compliance
 INFO - Posted comment to PR #123 in owner/repo
-INFO - Check complete: PASS - All files follow ADR standards
+INFO - Check complete: PASS - All evaluated files follow ADR standards
 INFO - Successfully processed job: ADR_COMPLIANCE for PR #123
 ```
 
@@ -417,6 +523,6 @@ cd lambda/tests
 - [Lambda: Query KB](lambda-query-kb.md) - RAG pipeline used by ADR compliance check
 - [Architecture Overview](architecture.md) - System design and data flows
 - [ADR-002: Development Workflow](adr/ADR-002-development-workflow.md) - PR analysis workflow
-- [ADR-003: Testing Standards](adr/ADR-005-testing-standards.md) - Test patterns
+- [ADR-005: Testing Standards](adr/ADR-005-testing-standards.md) - Test patterns
 
 <!-- Confluence sync -->

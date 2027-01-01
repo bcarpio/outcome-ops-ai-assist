@@ -119,8 +119,9 @@ ingested standards — the most-adopted capability. Runs in the
 customer's account; no diff leaves their boundary.
 
 - **`analyze-pr` + `process-pr-check`** — the orchestrator fetches the
-  diff + changed files, selects applicable checks by changed-file
-  glob, posts an initial status comment, and fans check jobs to an SQS
+  diff + changed files, selects applicable checks per changed file
+  from the shared path-only classifier (`shared/source_files.py`:
+  language, kind, entry point vs module; ADR-064), posts an initial status comment, and fans check jobs to an SQS
   FIFO queue ordered per PR (`MessageGroupId =
   pr-{owner}-{repo}-{pr_number}`); the worker runs the analysis, posts
   result comments, and persists them (`PK=PR#<n>`, `SK=CHECK#<type>`).
@@ -143,7 +144,8 @@ customer's account; no diff leaves their boundary.
   deferred to a `process-pr-check` completion fan-in
   (`_ado_mark_done_and_maybe_post_summary`) and posted as the newest
   thread once all checks finish, so it still lands on top.
-- **Six grounded checks** (verdicts PASS / WARN / FAIL): ADR
+- **Six grounded checks** (verdicts PASS / WARN / FAIL, plus
+  NOT_EVALUATED when a triggered check read none of its files): ADR
   compliance, breaking changes, architectural duplication, README
   freshness, test coverage, license/copyleft (ADR-008). ADR
   compliance, duplication, and license checks query the KB for the
@@ -152,6 +154,15 @@ customer's account; no diff leaves their boundary.
   symbols' callers/importers from the symbol graph, including consumers
   in other repos and in workspaces the repo's workspace is shared with
   (ADR-054, ADR-056).
+- **Every language, no silent PASS** (ADR-064): each check reads changed
+  files in every supported language; ADR compliance retrieves standards
+  per (language, role). A file a check does not read is named with its
+  reason and the message carries a code-computed "(N of M changed files
+  evaluated)"; reading none is `NOT_EVALUATED`, never PASS. Per-check
+  file cap `pr_check_max_files_per_check` (default 25,
+  `PR_CHECK_MAX_FILES_PER_CHECK`). `.outcomeops.yaml`
+  `code_generation.backend` no longer gates checks; `source_roots`,
+  `exclude_patterns` and `infrastructure.*` feed the classifier.
 - **Cross-SCM parity** — GitHub PRs, Azure DevOps PRs, and GitLab MRs
   (ADR-050 v1.2) get the same checks and the same collapsed
   `<details>` comments **upserted in place per push** (one per check,
@@ -241,7 +252,7 @@ webhook entry), `*-scheduler` (EventBridge cron driver), `*-sync`
   are removed.
 - **Force-Textract on `*_attachment` sources** — every user-uploaded
   binary (Salesforce / ServiceNow / Confluence / Jira attachment)
-  gets Textract OCR regardless of the PyPDF2-density heuristic, so
+  gets Textract OCR regardless of the pypdf text-density heuristic, so
   proposal PDFs, contracts, SOWs, and image-heavy documents don't
   lose their tables / signatures / diagrams to naive text extraction.
   Native code-repo PDFs keep the fast path.
