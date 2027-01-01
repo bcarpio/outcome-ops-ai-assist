@@ -77,10 +77,23 @@ class TestRetryDelay:
         mod = _load(GITHUB_BACKOFF_MAX_DELAY_S="120")
         reset = int(time.time()) + 3
         delay = mod._retry_delay(
-            {"X-RateLimit-Reset": str(reset)}, attempt=1,
+            {"X-RateLimit-Reset": str(reset), "X-RateLimit-Remaining": "0"},
+            attempt=1,
         )
         assert delay is not None
         assert 0 <= delay <= 4  # tolerance for test timing
+
+    def test_ratelimit_reset_ignored_while_quota_remains(self):
+        # Secondary-limit 403 with quota left: the reset is up to an hour
+        # away and must not make the caller give up; use jittered backoff.
+        mod = _load(GITHUB_BACKOFF_MAX_DELAY_S="120")
+        delay = mod._retry_delay(
+            {"X-RateLimit-Reset": str(int(time.time()) + 3600),
+             "X-RateLimit-Remaining": "4999"},
+            attempt=1,
+        )
+        assert delay is not None
+        assert 0 <= delay <= 1
 
     def test_no_header_falls_back_to_backoff(self):
         mod = _load()
@@ -250,18 +263,38 @@ class TestRateLimitDelay:
         mod = _load()
         with patch("shared.github_backoff.time.time", return_value=1000.0):
             delay = mod._rate_limit_delay(
-                {"Retry-After": "soon", "X-RateLimit-Reset": "1012"}, 1,
+                {"Retry-After": "soon", "X-RateLimit-Reset": "1012",
+                 "X-RateLimit-Remaining": "0"}, 1,
             )
         assert delay == 12.0
 
     def test_reset_in_past_is_zero(self):
         mod = _load()
         with patch("shared.github_backoff.time.time", return_value=2000.0):
-            assert mod._rate_limit_delay({"X-RateLimit-Reset": "1000"}, 1) == 0.0
+            assert mod._rate_limit_delay(
+                {"X-RateLimit-Reset": "1000", "X-RateLimit-Remaining": "0"}, 1,
+            ) == 0.0
 
     def test_bad_reset_falls_back(self):
         mod = _load()
-        assert mod._rate_limit_delay({"X-RateLimit-Reset": "x"}, 1) == 20.0
+        assert mod._rate_limit_delay(
+            {"X-RateLimit-Reset": "x", "X-RateLimit-Remaining": "0"}, 1,
+        ) == 20.0
+
+    def test_reset_ignored_while_quota_remains(self):
+        # Secondary-limit 403: GitHub still sends X-RateLimit-Reset (up to an
+        # hour away) with quota left. Use the doubling fallback, not the reset.
+        mod = _load()
+        with patch("shared.github_backoff.time.time", return_value=1000.0):
+            delay = mod._rate_limit_delay(
+                {"X-RateLimit-Reset": "4600", "X-RateLimit-Remaining": "4999"}, 1,
+            )
+        assert delay == 20.0
+
+    def test_reset_ignored_without_remaining_header(self):
+        mod = _load()
+        with patch("shared.github_backoff.time.time", return_value=1000.0):
+            assert mod._rate_limit_delay({"X-RateLimit-Reset": "4600"}, 2) == 40.0
 
     def test_fallback_doubles(self):
         mod = _load()

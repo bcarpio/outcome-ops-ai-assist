@@ -62,8 +62,8 @@ def _retry_delay(headers: Dict[str, str], attempt: int) -> Optional[float]:
 
     Precedence:
     1. Retry-After (RFC-standard 429/503 header) — highest priority.
-    2. X-RateLimit-Reset (GitHub-specific, epoch seconds) — when the primary
-       limit resets.
+    2. X-RateLimit-Reset (GitHub-specific, epoch seconds), only when
+       X-RateLimit-Remaining is 0 (the primary limit is spent).
     3. Fallback exponential backoff base=1s, cap=8s, jittered.
 
     Returns None if the wait would exceed `_max_delay_s()` (caller should give up).
@@ -76,9 +76,12 @@ def _retry_delay(headers: Dict[str, str], attempt: int) -> Optional[float]:
         except ValueError:
             pass
 
+    # The reset header rides on every GitHub response; it only means "wait
+    # until then" once the primary limit is spent (remaining == 0).
     reset = (headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset")
              or headers.get("X-RateLimit-Reset-At"))
-    if reset:
+    remaining = headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining")
+    if reset and str(remaining or "").strip() == "0":
         try:
             delay = max(0.0, float(reset) - time.time())
             return delay if delay <= _max_delay_s() else None
@@ -147,8 +150,11 @@ def _rate_limit_delay(headers: Any, attempt: int) -> float:
             return max(0.0, float(retry_after))
         except (TypeError, ValueError):
             pass
+    # GitHub sends X-RateLimit-Reset on every response, so it only means
+    # "wait until then" when the primary limit is spent. A secondary-limit
+    # 403 with quota left falls through to the doubling fallback.
     reset = h.get("x-ratelimit-reset")
-    if reset:
+    if reset and str(h.get("x-ratelimit-remaining", "")).strip() == "0":
         try:
             return max(0.0, float(reset) - time.time())
         except (TypeError, ValueError):
